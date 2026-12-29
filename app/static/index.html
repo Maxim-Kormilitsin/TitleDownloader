@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TitleDownloader</title>
+  <link rel="icon" type="image/x-icon" href="/static/favicon.ico">
+  <link rel="icon" type="image/png" href="/static/logo.png">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div id="startup-splash" class="startup-splash">
+    <div class="splash-inner">
+      <div class="splash-art-wrap">
+        <img id="splash-gif" class="splash-gif" src="/static/rem_splash.gif" alt="">
+      </div>
+      <div class="splash-brand-row">
+        <img class="splash-mini-logo" src="/static/logo.png" alt="">
+        <span class="splash-title">TitleDownloader</span>
+      </div>
+      <div id="splash-status" class="splash-status">Загрузка каталога...</div>
+      <div class="splash-bar"><div class="splash-bar-fill"></div></div>
+    </div>
+  </div>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <img class="brand-logo" src="/static/logo.png" alt="TitleDownloader">
+        <div>
+          <div class="brand-title">TitleDownloader</div>
+          <div class="brand-sub">Просмотр и загрузка</div>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-tab="catalog">
+          <span class="nav-ico">&#128269;</span>
+          <span>Каталог и поиск</span>
+        </button>
+        <button class="nav-item" data-tab="history">
+          <span class="nav-ico">&#128337;</span>
+          <span>История</span>
+        </button>
+        <button class="nav-item" data-tab="bookmarks">
+          <span class="nav-ico">&#9733;</span>
+          <span>Избранное</span>
+        </button>
+        <button class="nav-item" data-tab="downloads">
+          <span class="nav-ico">&#11015;</span>
+          <span>Загрузки</span>
+          <span id="nav-dl-badge" class="badge hidden">0</span>
+        </button>
+        <button class="nav-item" data-tab="settings">
+          <span class="nav-ico">&#9881;</span>
+          <span>Настройки</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button id="btn-sidebar-folder" class="btn btn-ghost btn-block">Папка загрузок</button>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <section id="view-catalog" class="view active">
+        <div class="search-header">
+          <div class="search-row">
+            <select id="search-mode" class="select-input">
+              <option value="title">Название</option>
+              <option value="shikimori">Shikimori ID</option>
+              <option value="kinopoisk">Кинопоиск ID</option>
+              <option value="imdb">IMDb ID</option>
+              <option value="url">Прямая ссылка</option>
+            </select>
+            <div class="search-input-wrap">
+              <input id="search-input" type="text" class="text-input" placeholder="Введите название аниме, фильма или сериала...">
+              <button id="btn-clear-search" class="icon-clear hidden" title="Очистить">&times;</button>
+            </div>
+            <button id="btn-search" class="btn btn-primary">Найти</button>
+          </div>
+
+          <div class="filter-row">
+            <div class="type-pills" id="type-pills">
+              <button class="pill active" data-types="anime-serial,anime">Аниме</button>
+              <button class="pill" data-types="">Все</button>
+              <button class="pill" data-types="anime-serial">Аниме-сериалы</button>
+              <button class="pill" data-types="anime">Аниме-фильмы</button>
+              <button class="pill" data-types="foreign-serial,russian-serial">Сериалы</button>
+              <button class="pill" data-types="foreign-movie,russian-movie">Фильмы</button>
+              <button class="pill" data-types="cartoon-serial,cartoon">Мультфильмы</button>
+            </div>
+
+            <div class="filter-controls">
+              <select id="filter-tr-type" class="select-input select-sm">
+                <option value="">Любой перевод</option>
+                <option value="voice">Только озвучка</option>
+                <option value="subtitles">Только субтитры</option>
+              </select>
+              <select id="filter-sort" class="select-input select-sm">
+                <option value="updated_at">По обновлению</option>
+                <option value="imdb_rating">Рейтинг IMDb</option>
+                <option value="kinopoisk_rating">Рейтинг Кинопоиска</option>
+                <option value="shikimori_rating">Рейтинг Shikimori</option>
+                <option value="year">По году</option>
+              </select>
+              <label class="toggle-inline">
+                <input id="toggle-group" type="checkbox" checked>
+                <span>Группировать озвучки</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="results-meta">
+          <span id="results-status">Загрузка каталога...</span>
+        </div>
+
+        <div id="catalog-grid" class="cards-grid"></div>
+
+        <div class="load-more-wrap">
+          <button id="btn-load-more" class="btn btn-secondary hidden">Загрузить ещё</button>
+        </div>
+      </section>
+
+      <section id="view-detail" class="view">
+        <div class="detail-topbar">
+          <button id="btn-back" class="btn btn-ghost">&larr; Назад</button>
+          <div class="detail-topbar-title" id="detail-topbar-title"></div>
+          <button id="btn-bookmark" class="btn btn-secondary">&#9734; В избранное</button>
+        </div>
+
+        <div class="detail-layout">
+          <div class="player-column">
+            <div class="player-box" id="player-box">
+              <video id="video-player" controls playsinline></video>
+              <div id="pip-floating-bar" class="pip-floating-bar">
+                <span id="pip-ep-label" class="pip-ep-label"></span>
+                <div class="pip-floating-actions">
+                  <button id="btn-pip-prev" class="btn btn-secondary btn-xs" title="Предыдущая серия">&larr;</button>
+                  <button id="btn-pip-next" class="btn btn-secondary btn-xs" title="Следующая серия">&rarr;</button>
+                  <button id="btn-pip-exit" class="btn btn-primary btn-xs" title="Вернуть обычное окно (Esc)">Обычный режим</button>
+                </div>
+              </div>
+              <div id="player-overlay" class="player-overlay">
+                <div class="player-overlay-content">
+                  <div class="spinner hidden" id="player-spinner"></div>
+                  <div id="player-message">Выберите серию или нажмите «Смотреть»</div>
+                  <div class="player-overlay-actions hidden" id="player-resume-actions">
+                    <button id="btn-resume-saved" class="btn btn-primary btn-sm">Продолжить просмотр</button>
+                  </div>
+                  <div class="player-overlay-actions hidden" id="player-error-actions">
+                    <button id="btn-retry-stream" class="btn btn-primary btn-sm">Повторить</button>
+                    <button id="btn-open-net-settings" class="btn btn-secondary btn-sm">Настройки сети / VPN</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="player-toolbar">
+              <div class="player-toolbar-left">
+                <button id="btn-prev-ep" class="btn btn-secondary btn-sm" disabled>&larr; Пред</button>
+                <button id="btn-next-ep" class="btn btn-secondary btn-sm" disabled>След &rarr;</button>
+                <span id="now-playing-label" class="now-playing-label">Не воспроизводится</span>
+              </div>
+              <div class="player-toolbar-right">
+                <select id="player-quality" class="select-input select-sm" title="Качество">
+                  <option value="">Качество</option>
+                </select>
+                <select id="player-speed" class="select-input select-sm" title="Скорость">
+                  <option value="0.5">0.5x</option>
+                  <option value="0.75">0.75x</option>
+                  <option value="1" selected>1x</option>
+                  <option value="1.25">1.25x</option>
+                  <option value="1.5">1.5x</option>
+                  <option value="2">2x</option>
+                </select>
+                <button id="btn-skip-intro" class="btn btn-secondary btn-sm" title="Пропустить опенинг">+85с</button>
+                <button id="btn-pip" class="btn btn-secondary btn-sm" title="Картинка в картинке поверх всех окон (клавиша I)">&#10697; Картинка в картинке</button>
+                <button id="btn-dl-current" class="btn btn-primary btn-sm" disabled>Скачать MP4</button>
+                <button id="btn-ext-player" class="btn btn-ghost btn-sm" disabled title="Открыть во внешнем плеере">Внешний</button>
+                <button id="btn-copy-m3u8" class="btn btn-ghost btn-sm" disabled title="Копировать .m3u8">M3U8</button>
+              </div>
+            </div>
+
+            <div class="title-info-card">
+              <img id="detail-poster" class="detail-poster" alt="">
+              <div class="detail-meta">
+                <h1 id="detail-title"></h1>
+                <div id="detail-subtitle" class="detail-subtitle"></div>
+                <div id="detail-badges" class="detail-badges"></div>
+                <div id="detail-genres" class="detail-genres"></div>
+                <p id="detail-description" class="detail-description"></p>
+              </div>
+            </div>
+          </div>
+
+          <div class="side-column">
+            <div class="panel">
+              <div class="panel-head">
+                <h3>Озвучки и субтитры</h3>
+                <span id="translations-count-badge" class="pill-count">0</span>
+              </div>
+              <div class="tr-controls">
+                <div class="tr-filter-tabs" id="tr-filter-tabs">
+                  <button class="mini-tab active" data-tr-filter="all">Все</button>
+                  <button class="mini-tab" data-tr-filter="voice">Озвучка</button>
+                  <button class="mini-tab" data-tr-filter="subtitles">Субтитры</button>
+                </div>
+                <input id="tr-search-input" type="text" class="text-input input-sm" placeholder="Фильтр озвучек...">
+              </div>
+              <div id="translations-loading" class="inline-loader hidden">Загрузка всех озвучек...</div>
+              <div id="translations-list" class="translations-list"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <h3 id="episodes-panel-title">Серии</h3>
+                <div class="dl-quality-wrap">
+                  <select id="batch-quality" class="select-input select-sm">
+                    <option value="max">Макс. качество</option>
+                    <option value="1080">1080p</option>
+                    <option value="720">720p</option>
+                    <option value="480">480p</option>
+                    <option value="360">360p</option>
+                  </select>
+                </div>
+              </div>
+
+              <div id="seasons-tabs" class="seasons-tabs hidden"></div>
+
+              <div id="batch-controls" class="batch-controls">
+                <div class="batch-row">
+                  <button id="btn-select-all" class="btn btn-ghost btn-xs">Выбрать все</button>
+                  <button id="btn-deselect-all" class="btn btn-ghost btn-xs">Снять</button>
+                  <div class="range-box">
+                    <input id="range-from" type="number" min="1" class="num-input" placeholder="от">
+                    <span>-</span>
+                    <input id="range-to" type="number" min="1" class="num-input" placeholder="до">
+                    <button id="btn-select-range" class="btn btn-ghost btn-xs">ОК</button>
+                  </div>
+                </div>
+                <div class="batch-row">
+                  <button id="btn-dl-selected" class="btn btn-primary btn-sm" disabled>Скачать выбранные (0)</button>
+                  <button id="btn-dl-season" class="btn btn-secondary btn-sm">Весь сезон</button>
+                  <button id="btn-export-links" class="btn btn-ghost btn-sm" title="Получить список прямых ссылок M3U8">Экспорт ссылок</button>
+                </div>
+              </div>
+
+              <div id="movie-actions" class="movie-actions hidden">
+                <button id="btn-watch-movie" class="btn btn-primary btn-block">Смотреть фильм</button>
+                <button id="btn-dl-movie" class="btn btn-secondary btn-block">Скачать MP4</button>
+                <button id="btn-export-movie" class="btn btn-ghost btn-block">Получить ссылку M3U8</button>
+              </div>
+
+              <div id="episodes-list" class="episodes-list"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-history" class="view">
+        <div class="view-header">
+          <h2>История просмотров</h2>
+          <button id="btn-clear-history" class="btn btn-ghost btn-sm">Очистить историю</button>
+        </div>
+        <div id="history-list" class="history-list"></div>
+      </section>
+
+      <section id="view-bookmarks" class="view">
+        <div class="view-header">
+          <h2>Избранное</h2>
+        </div>
+        <div id="bookmarks-grid" class="cards-grid"></div>
+      </section>
+
+      <section id="view-downloads" class="view">
+        <div class="view-header">
+          <h2>Менеджер загрузок</h2>
+          <div class="header-actions">
+            <button id="btn-dl-open-dir" class="btn btn-secondary btn-sm">Открыть папку</button>
+            <button id="btn-dl-clear" class="btn btn-ghost btn-sm">Очистить завершённые</button>
+          </div>
+        </div>
+        <div id="downloads-list" class="downloads-list"></div>
+      </section>
+
+      <section id="view-settings" class="view">
+        <div class="view-header">
+          <h2>Настройки</h2>
+          <button id="btn-save-settings" class="btn btn-primary btn-sm">Сохранить настройки</button>
+        </div>
+
+        <div class="settings-grid">
+          <div class="panel">
+            <h3>Загрузка и видео</h3>
+            <div class="form-group">
+              <label>Папка для сохранения</label>
+              <div class="input-row">
+                <input id="set-download-dir" type="text" class="text-input">
+                <button id="btn-pick-dir" class="btn btn-secondary">Выбрать...</button>
+              </div>
+            </div>
+
+            <div class="form-row-2">
+              <div class="form-group">
+                <label>Качество по умолчанию</label>
+                <select id="set-default-quality" class="select-input">
+                  <option value="max">Максимальное</option>
+                  <option value="1080">1080p</option>
+                  <option value="720">720p</option>
+                  <option value="480">480p</option>
+                  <option value="360">360p</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label>Одновременных загрузок</label>
+                <input id="set-max-downloads" type="number" min="1" max="6" class="text-input">
+              </div>
+            </div>
+
+            <div class="form-row-2">
+              <div class="form-group">
+                <label>Потоков на одну загрузку</label>
+                <input id="set-seg-concurrency" type="number" min="1" max="16" class="text-input">
+              </div>
+              <div class="form-group">
+                <label>Статус FFmpeg</label>
+                <div id="ffmpeg-status-pill" class="status-pill">Проверка...</div>
+              </div>
+            </div>
+
+            <label class="checkbox-row">
+              <input id="set-remux-mp4" type="checkbox">
+              <span>Конвертировать HLS в MP4 без потери качества (FFmpeg)</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="set-create-subfolders" type="checkbox">
+              <span>Создавать отдельную папку для каждого тайтла и озвучки</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="set-auto-next" type="checkbox">
+              <span>Автоматически включать следующую серию</span>
+            </label>
+          </div>
+
+          <div class="panel">
+            <h3>Сеть, VPN и подключение</h3>
+            <div class="form-group">
+              <label>Режим подключения</label>
+              <select id="set-network-mode" class="select-input">
+                <option value="direct">Прямое соединение (игнорировать системный прокси Windows)</option>
+                <option value="system">Использовать системный прокси Windows</option>
+                <option value="proxy">Свой прокси (HTTP / SOCKS5)</option>
+              </select>
+            </div>
+
+            <div class="form-group" id="proxy-url-group">
+              <label>Адрес прокси (http://... или socks5://user:pass@host:port)</label>
+              <input id="set-proxy-url" type="text" class="text-input" placeholder="socks5://127.0.0.1:1080">
+            </div>
+
+            <div class="form-row-2">
+              <div class="form-group">
+                <label>Зеркало плеера</label>
+                <select id="set-preferred-mirror" class="select-input">
+                  <option value="auto">Авто (рекомендуется)</option>
+                  <option value="kodikplayer.com">Зеркало 1 (основное)</option>
+                  <option value="kodik.info">Зеркало 2</option>
+                  <option value="aniqit.com">Зеркало 3</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label>API Токен (свой, опционально)</label>
+                <input id="set-api-token" type="password" class="text-input" placeholder="Встроенный токен активен">
+              </div>
+            </div>
+
+            <div class="diag-bar">
+              <button id="btn-run-diag" class="btn btn-secondary">Проверить подключение</button>
+            </div>
+            <div id="diag-result" class="diag-result hidden"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="export-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Прямые ссылки M3U8</h3>
+        <button id="btn-close-export" class="btn btn-ghost btn-xs">&times;</button>
+      </div>
+      <div id="export-status" class="export-status"></div>
+      <textarea id="export-textarea" class="export-textarea" readonly></textarea>
+      <div class="modal-foot">
+        <button id="btn-copy-export" class="btn btn-primary btn-sm">Копировать всё</button>
+        <button id="btn-close-export-2" class="btn btn-secondary btn-sm">Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="/static/hls.min.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
