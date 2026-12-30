@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import re
@@ -2435,3 +2436,147 @@ class DownloadManager:
                 if seg.exists():
                     with seg.open("rb") as in_f:
                         shutil.copyfileobj(in_f, out_f, length=262144)
+
+
+def _looks_like_image(data: bytes) -> bool:
+    if not data or len(data) < 128:
+        return False
+    if data[:3] == b"\xff\xd8\xff":
+        return True
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return True
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return True
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return True
+    return False
+
+
+class PosterCache:
+    def __init__(self, client: TitleClient, max_files: int = 180):
+        self.client = client
+        self.max_files = max_files
+        self._dir = get_temp_base_dir() / "td_poster_cache"
+        self._dir.mkdir(parents=True, exist_ok=True)
+        self._sem = asyncio.Semaphore(6)
+        self._inflight = {}
+        self._host_failures = {}
+        self._host_blocked_until = {}
+        self._failed_keys = TTLCache(max_size=256, ttl_sec=180.0)
+
+    def _cache_path(self, cache_key: str) -> Path:
+        h = hashlib.sha1(cache_key.encode("utf-8", errors="ignore")).hexdigest()[:20]
+        return self._dir / f"{h}.img"
+
+    def get_cached(self, cache_key: str) -> str:
+        if not cache_key:
+            return ""
+        p = self._cache_path(cache_key)
+        try:
+            if p.is_file() and p.stat().st_size >= 128:
+                return str(p)
+        except OSError:
+            pass
+        return ""
+
+    def _is_host_blocked(self, host: str) -> bool:
+        until = self._host_blocked_until.get(host, 0.0)
+        if until and time.monotonic() < until:
+            return True
+        return False
+
+    def _record_host_ok(self, host: str):
+        self._host_failures[host] = 0
+        self._host_blocked_until.pop(host, None)
+
+    def _record_host_fail(self, host: str):
+        cnt = self._host_failures.get(host, 0) + 1
+        self._host_failures[host] = cnt
+        if cnt >= 2:
+            self._host_blocked_until[host] = time.monotonic() + 120.0
+
+    def _prune_old(self):
+        try:
+            files = sorted(self._dir.glob("*.img"), key=lambda x: x.stat().st_mtime)
+            excess = len(files) - self.max_files
+            for f in files[: max(0, excess)]:
+                f.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    async def fetch_poster(self, cache_key: str, urls: list) -> str:
+        if not cache_key or not urls:
+            return ""
+        existing = self.get_cached(cache_key)
+        if existing:
+            return existing
+        if self._failed_keys.get(cache_key):
+            return ""
+        inflight = self._inflight.get(cache_key)
+        if inflight is not None:
+            return await asyncio.shield(inflight)
+
+        async def _do_fetch() -> str:
+            ordered = []
+            seen = set()
+            for u in urls:
+                nu = normalize_url(u)
+                if nu and nu not in seen:
+                    seen.add(nu)
+                    ordered.append(nu)
+            if not ordered:
+                return ""
+            client = self.client.get_shared_client()
+            async with self._sem:
+                for u in ordered:
+                    host = urlparse(u).netloc.lower()
+                    if host and self._is_host_blocked(host):
+                        continue
+                    try:
+                        resp = await client.get(
+                            u,
+                            timeout=httpx.Timeout(4.5, connect=3.5),
+                            headers={"Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"},
+                        )
+                        if resp.status_code == 200 and _looks_like_image(resp.content):
+                            if host:
+                                self._record_host_ok(host)
+                            target = self._cache_path(cache_key)
+                            tmp = target.with_suffix(".tmp")
+                            tmp.write_bytes(resp.content)
+                            os.replace(tmp, target)
+                            self._prune_old()
+                            return str(target)
+                    except Exception:
+                        if host:
+                            self._record_host_fail(host)
+                for u in ordered:
+                    host = urlparse(u).netloc.lower()
+                    if not (host and self._is_host_blocked(host)):
+                        continue
+                    try:
+                        resp = await client.get(
+                            u,
+                            timeout=httpx.Timeout(3.5, connect=2.5),
+                            headers={"Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"},
+                        )
+                        if resp.status_code == 200 and _looks_like_image(resp.content):
+                            self._record_host_ok(host)
+                            target = self._cache_path(cache_key)
+                            tmp = target.with_suffix(".tmp")
+                            tmp.write_bytes(resp.content)
+                            os.replace(tmp, target)
+                            self._prune_old()
+                            return str(target)
+                    except Exception:
+                        pass
+            self._failed_keys.set(cache_key, True)
+            return ""
+
+        task = asyncio.create_task(_do_fetch())
+        self._inflight[cache_key] = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if self._inflight.get(cache_key) is task:
+                self._inflight.pop(cache_key, None)

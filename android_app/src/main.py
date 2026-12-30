@@ -13,6 +13,7 @@ try:
         USER_AGENT,
         ApiError,
         DownloadManager,
+        PosterCache,
         Storage,
         TitleClient,
         choose_quality,
@@ -27,6 +28,7 @@ except ImportError:
         USER_AGENT,
         ApiError,
         DownloadManager,
+        PosterCache,
         Storage,
         TitleClient,
         choose_quality,
@@ -71,19 +73,19 @@ SEARCH_HINTS = {
 }
 
 TYPE_OPTIONS = [
-    ("anime-serial,anime", "Тайтлы (основные)"),
+    ("anime-serial,anime", "Основные"),
     ("", "Весь каталог"),
     ("anime-serial", "Многосерийные"),
     ("anime", "Полнометражные"),
-    ("foreign-serial,russian-serial,foreign-movie,russian-movie", "Другие тайтлы"),
+    ("foreign-serial,russian-serial,foreign-movie,russian-movie", "Другие"),
     ("cartoon-serial,cartoon", "Мультфильмы"),
 ]
 
 SORT_OPTIONS = [
-    ("updated_at", "По обновлению"),
+    ("updated_at", "Обновление"),
     ("imdb_rating", "Рейтинг (мир)"),
     ("kinopoisk_rating", "Рейтинг (база)"),
-    ("shikimori_rating", "Рейтинг (каталог)"),
+    ("shikimori_rating", "Рейтинг (кат.)"),
     ("year", "По году"),
 ]
 
@@ -145,6 +147,7 @@ class TitleDownloaderApp:
         self.page = page
         self.storage = Storage()
         self.client = TitleClient(self.storage)
+        self.poster_cache = PosterCache(self.client)
         self.downloader = DownloadManager(self.storage, self.client)
 
         self.active_tab = "catalog"
@@ -196,10 +199,13 @@ class TitleDownloaderApp:
         self._search_field = None
         self._dl_list_holder = None
         self._dl_badge_texts = []
+        self._ui_gen = 0
+        self._pending_posters = []
         self._root_holder = ft.Container(expand=True, bgcolor=BG)
         self._splash_layer = self._build_splash_overlay()
         self._stack = ft.Stack(
             expand=True,
+            fit=ft.StackFit.EXPAND,
             controls=[self._root_holder, self._splash_layer],
         )
 
@@ -440,6 +446,12 @@ class TitleDownloaderApp:
             self.page.update()
         except Exception:
             pass
+        if self._pending_posters:
+            gen = self._ui_gen
+            batch = list(self._pending_posters)
+            self._pending_posters = []
+            for holder, ckey, urls in batch:
+                self.page.run_task(self._resolve_card_poster, holder, ckey, urls, gen)
 
     def _on_lifecycle(self, e):
         st = getattr(e, "state", None) or getattr(e, "data", None)
@@ -457,6 +469,9 @@ class TitleDownloaderApp:
         is_land, bucket, w, h = self._layout_mode()
         cur_bucket = (is_land, bucket, int(w // 80), int(h // 80))
         if cur_bucket != self._last_layout_bucket:
+            prev_land = self._last_layout_bucket[0] if self._last_layout_bucket else is_land
+            if prev_land and not is_land:
+                self.filters_open = False
             self._last_layout_bucket = cur_bucket
             self._rebuild_ui()
 
@@ -516,7 +531,9 @@ class TitleDownloaderApp:
     def _rebuild_ui(self):
         is_land, bucket, w, h = self._layout_mode()
         self._last_layout_bucket = (is_land, bucket, int(w // 80), int(h // 80))
+        self._ui_gen += 1
         self._dl_badge_texts.clear()
+        self._pending_posters = []
         self._dl_list_holder = None
 
         if self.in_detail and self.current_card:
@@ -572,12 +589,22 @@ class TitleDownloaderApp:
                 destinations=destinations,
                 on_change=lambda e: self._select_tab(NAV_ITEMS[e.control.selected_index][0]),
             )
-            self._root_holder.content = ft.SafeArea(expand=True, bottom=False, content=main_body)
+            self._root_holder.content = ft.SafeArea(
+                expand=True,
+                avoid_intrusions_bottom=False,
+                content=main_body,
+            )
 
         try:
             self.page.update()
         except Exception:
             pass
+        if self._pending_posters:
+            gen = self._ui_gen
+            batch = list(self._pending_posters)
+            self._pending_posters = []
+            for holder, ckey, urls in batch:
+                self.page.run_task(self._resolve_card_poster, holder, ckey, urls, gen)
 
     def _build_sidebar(self, bucket: str) -> ft.Container:
         compact_rail = bucket == "rail"
@@ -694,8 +721,7 @@ class TitleDownloaderApp:
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     controls=[
                         ft.Image(src="logo.png", width=28, height=28, border_radius=8, fit=ft.BoxFit.COVER),
-                        ft.Text("TitleDownloader", size=17, weight=ft.FontWeight.W_800, color=TEXT, expand=True),
-                        ft.Text(self.catalog_status, size=11, color=TEXT_DIM, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                        ft.Text("TitleDownloader", size=17, weight=ft.FontWeight.W_800, color=TEXT, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                     ],
                 )
             )
@@ -724,7 +750,7 @@ class TitleDownloaderApp:
         top_rows.append(search_row)
 
         if self.filters_open:
-            dd_w = 152 if is_land else min(168, max(132, int((w - 36) / 2)))
+            dd_w = 166 if is_land else min(172, max(136, int((w - 44) / 2)))
             filters_wrap = ft.Container(
                 bgcolor=BG_ELEV,
                 border=ft.Border.all(1, BORDER),
@@ -800,15 +826,14 @@ class TitleDownloaderApp:
             )
             top_rows.append(filters_wrap)
 
-        if is_land:
-            top_rows.append(
-                ft.Row(
-                    spacing=8,
-                    controls=[
-                        ft.Text(self.catalog_status, size=12, color=TEXT_DIM, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                    ],
-                )
+        top_rows.append(
+            ft.Row(
+                spacing=8,
+                controls=[
+                    ft.Text(self.catalog_status, size=11 if not is_land else 12, color=TEXT_DIM, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                ],
             )
+        )
 
         if self.catalog_loading and not self.catalog_items:
             body_area = ft.Container(
@@ -870,15 +895,15 @@ class TitleDownloaderApp:
 
     def _build_poster_grid(self, items: list, is_land: bool, w: float) -> ft.GridView:
         avail_w = w - (236 if (is_land and w >= 900) else (190 if (is_land and w >= 680) else (84 if is_land else 20)))
-        if avail_w < 430:
-            max_ext = 195
-            ratio = 0.60
-        elif avail_w < 700:
-            max_ext = 175
-            ratio = 0.61
-        else:
+        if avail_w < 460:
+            max_ext = 200
+            ratio = 0.58
+        elif avail_w < 720:
             max_ext = 180
-            ratio = 0.62
+            ratio = 0.60
+        else:
+            max_ext = 182
+            ratio = 0.61
 
         hist_map = {_card_key(h): h for h in self.storage.get_history()}
         cards = [self._build_poster_card(it, hist_map.get(_card_key(it))) for it in items]
@@ -891,15 +916,18 @@ class TitleDownloaderApp:
             controls=cards,
         )
 
-    def _build_poster_card(self, card: dict, hist: dict = None) -> ft.Container:
-        rating = card.get("rating_shiki") or card.get("rating_kp") or card.get("rating_imdb") or 0
-        poster_url = card.get("poster") or ""
-        eps = card.get("max_episodes") or 0
-        tr_cnt = card.get("translations_count") or len(card.get("translations") or [])
-        year = card.get("year") or ""
+    def _poster_candidates(self, card: dict) -> list:
+        out = []
+        p = card.get("poster") or ""
+        if p:
+            out.append(p)
+        for u in card.get("posters") or []:
+            if u and u not in out:
+                out.append(u)
+        return out
 
-        fallback_art = ft.Container(
-            expand=True,
+    def _make_fallback_art(self) -> ft.Container:
+        return ft.Container(
             bgcolor=BG_ELEV,
             alignment=ft.Alignment.CENTER,
             content=ft.Column(
@@ -913,21 +941,66 @@ class TitleDownloaderApp:
             ),
         )
 
-        if poster_url:
-            img_ctl = ft.Image(
-                src=poster_url,
-                placeholder_src="rem_card.gif",
-                placeholder_fit=ft.BoxFit.CONTAIN,
+    async def _resolve_card_poster(self, holder: ft.Container, cache_key: str, urls: list, gen: int):
+        path = await self.poster_cache.fetch_poster(cache_key, urls)
+        if gen != self._ui_gen or not self.alive:
+            return
+        if path:
+            holder.content = ft.Image(
+                src=path,
                 fit=ft.BoxFit.COVER,
                 cache_width=320,
                 gapless_playback=True,
-                expand=True,
-                error_content=fallback_art,
+                error_content=self._make_fallback_art(),
             )
         else:
-            img_ctl = fallback_art
+            holder.content = self._make_fallback_art()
+        for _ in range(5):
+            if gen != self._ui_gen or not self.alive:
+                return
+            try:
+                holder.update()
+                return
+            except Exception:
+                await asyncio.sleep(0.08)
 
-        stack_items = [img_ctl]
+    def _build_poster_card(self, card: dict, hist: dict = None) -> ft.Container:
+        rating = card.get("rating_shiki") or card.get("rating_kp") or card.get("rating_imdb") or 0
+        urls = self._poster_candidates(card)
+        eps = card.get("max_episodes") or 0
+        tr_cnt = card.get("translations_count") or len(card.get("translations") or [])
+        year = card.get("year") or ""
+        ckey = _card_key(card) or (urls[0] if urls else "")
+        cached_path = self.poster_cache.get_cached(ckey) if urls else ""
+
+        if cached_path:
+            img_inner = ft.Image(
+                src=cached_path,
+                fit=ft.BoxFit.COVER,
+                cache_width=320,
+                gapless_playback=True,
+                error_content=self._make_fallback_art(),
+            )
+        elif urls:
+            img_inner = ft.Container(
+                bgcolor=BG_ELEV,
+                alignment=ft.Alignment.CENTER,
+                content=ft.Image(
+                    src="rem_card.gif",
+                    width=88,
+                    height=88,
+                    fit=ft.BoxFit.CONTAIN,
+                    gapless_playback=True,
+                ),
+            )
+        else:
+            img_inner = self._make_fallback_art()
+
+        img_holder = ft.Container(bgcolor=BG_ELEV, content=img_inner)
+        if urls and not cached_path:
+            self._pending_posters.append((img_holder, ckey, urls))
+
+        stack_items = [img_holder]
         if rating:
             stack_items.append(
                 ft.Container(
@@ -986,7 +1059,7 @@ class TitleDownloaderApp:
                         expand=True,
                         bgcolor=BG_ELEV,
                         clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
-                        content=ft.Stack(expand=True, controls=stack_items),
+                        content=ft.Stack(expand=True, fit=ft.StackFit.EXPAND, controls=stack_items),
                     ),
                     ft.Container(
                         padding=ft.Padding.symmetric(horizontal=8, vertical=6),
@@ -1412,7 +1485,7 @@ class TitleDownloaderApp:
                     btn_lbl = f"Продолжить (E{saved_hist['episode']} · {format_time(t_sec)})"
                 else:
                     btn_lbl = f"Смотреть (E{saved_hist['episode']})"
-            poster_bg = card.get("poster") or ""
+            poster_bg = self.poster_cache.get_cached(_card_key(card)) or card.get("poster") or ""
             bg_layers = []
             if poster_bg:
                 bg_layers.append(
@@ -1420,12 +1493,10 @@ class TitleDownloaderApp:
                         src=poster_bg,
                         fit=ft.BoxFit.COVER,
                         opacity=0.28,
-                        expand=True,
                     )
                 )
             bg_layers.append(
                 ft.Container(
-                    expand=True,
                     alignment=ft.Alignment.CENTER,
                     content=ft.Column(
                         alignment=ft.MainAxisAlignment.CENTER,
@@ -1449,7 +1520,7 @@ class TitleDownloaderApp:
                     ),
                 )
             )
-            inner = ft.Stack(expand=True, controls=bg_layers)
+            inner = ft.Stack(expand=True, fit=ft.StackFit.EXPAND, controls=bg_layers)
 
         return ft.Container(
             height=player_h,
@@ -2433,6 +2504,9 @@ class TitleDownloaderApp:
         pad = 14 if is_land else 10
         items = self.storage.get_history()
         header = ft.Row(
+            wrap=True,
+            spacing=8,
+            run_spacing=6,
             alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
             controls=[
@@ -2465,23 +2539,28 @@ class TitleDownloaderApp:
                 d_sec = int(h.get("duration") or 0)
                 time_lbl = f"{format_time(t_sec)} / {format_time(d_sec)}" if d_sec else (format_time(t_sec) if t_sec else "")
                 pct = (t_sec / d_sec) if d_sec > 0 else 0.0
-                poster = h.get("poster") or ""
+                poster_cached = self.poster_cache.get_cached(_card_key(h))
+                poster = poster_cached or h.get("poster") or ""
+                thumb_img = (
+                    ft.Image(
+                        src=poster,
+                        fit=ft.BoxFit.COVER,
+                        cache_width=120,
+                        error_content=ft.Image(src="logo.png", fit=ft.BoxFit.COVER),
+                    )
+                    if poster
+                    else ft.Image(src="logo.png", fit=ft.BoxFit.COVER)
+                )
                 thumb = ft.Container(
                     width=54,
                     height=76,
                     bgcolor=BG_ELEV,
                     border_radius=8,
                     clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
-                    content=ft.Image(
-                        src=poster,
-                        placeholder_src="rem_card.gif",
-                        fit=ft.BoxFit.COVER,
-                        cache_width=120,
-                        error_content=ft.Image(src="logo.png", fit=ft.BoxFit.COVER),
-                    )
-                    if poster
-                    else ft.Image(src="logo.png", fit=ft.BoxFit.COVER),
+                    content=thumb_img,
                 )
+                if not poster_cached and h.get("poster"):
+                    self._pending_posters.append((thumb, _card_key(h), [h["poster"]]))
                 sub_txt = " · ".join(x for x in (h.get("translation_title", ""), ep_lbl, time_lbl) if x)
                 rows.append(
                     ft.Container(
