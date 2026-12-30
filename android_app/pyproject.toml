@@ -1,0 +1,40 @@
+[project]
+name = "titledownloader"
+version = "1.0.0"
+description = "Настольное и мобильное приложение для поиска, просмотра и скачивания тайтлов в разных озвучках и субтитрах"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "flet>=1.2.2",
+    "flet-video>=1.2.2",
+    "httpx[socks]>=0.28.0",
+]
+
+[tool.flet]
+org = "com.titledownloader"
+product = "TitleDownloader"
+company = "TitleDownloader"
+copyright = "Copyright (C) 2026 TitleDownloader"
+icon_background = "#0b0e17"
+
+[tool.flet.app]
+path = "src"
+module = "main"
+
+[tool.flet.splash]
+color = "#0b0e17"
+dark_color = "#0b0e17"
+android = true
+web = false
+ios = false
+
+[tool.flet.android]
+adaptive_icon_background = "#0b0e17"
+split_per_abi = false
+
+[tool.flet.android.manifest_application]
+usesCleartextTraffic = true
+
+[tool.flet.android.permission]
+"android.permission.INTERNET" = true
+"android.permission.ACCESS_NETWORK_STATE" = true
+"android.permission.WAKE_LOCK" = true
