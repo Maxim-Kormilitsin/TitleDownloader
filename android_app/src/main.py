@@ -274,6 +274,10 @@ class TitleDownloaderApp:
         self.catalog_status = "Загрузка каталога..."
         self._catalog_task = None
         self._catalog_seq = 0
+        self._cat_grid = None
+        self._cat_status_txt = None
+        self._cat_more_box = None
+        self._cat_more_btn = None
 
         self.current_card = None
         self.current_tr_idx = 0
@@ -743,6 +747,10 @@ class TitleDownloaderApp:
         self._dl_listview = None
         self._dl_card_refs = {}
         self._dl_rendered_ids = []
+        self._cat_grid = None
+        self._cat_status_txt = None
+        self._cat_more_box = None
+        self._cat_more_btn = None
         self._detail_refs = {}
         self._sidebar_ref = None
         self._safe_area_ref = None
@@ -1043,12 +1051,18 @@ class TitleDownloaderApp:
             )
             top_rows.append(filters_wrap)
 
+        self._cat_status_txt = ft.Text(
+            self.catalog_status,
+            size=11 if not is_land else 12,
+            color=TEXT_DIM,
+            expand=True,
+            max_lines=1,
+            overflow=ft.TextOverflow.ELLIPSIS,
+        )
         top_rows.append(
             ft.Row(
                 spacing=8,
-                controls=[
-                    ft.Text(self.catalog_status, size=11 if not is_land else 12, color=TEXT_DIM, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                ],
+                controls=[self._cat_status_txt],
             )
         )
 
@@ -1106,27 +1120,29 @@ class TitleDownloaderApp:
                 ),
             )
         else:
-            body_area = self._build_poster_grid(self.catalog_items, is_land, w)
+            self._cat_grid = self._build_poster_grid(self.catalog_items, is_land, w)
+            body_area = self._cat_grid
+
+        self._cat_more_btn = ft.Button(
+            "Загрузка..." if self.catalog_loading else "Загрузить ещё",
+            icon=ft.Icons.EXPAND_MORE,
+            bgcolor=BG_CARD,
+            color=TEXT,
+            disabled=self.catalog_loading,
+            on_click=lambda e: self._start_catalog_load(reset=False),
+        )
+        self._cat_more_box = ft.Container(
+            padding=ft.Padding.only(top=6),
+            alignment=ft.Alignment.CENTER,
+            visible=bool(self.next_page and self.catalog_items),
+            content=self._cat_more_btn,
+        )
 
         controls = [
             ft.Column(spacing=8, controls=top_rows),
             body_area,
+            self._cat_more_box,
         ]
-        if self.next_page and self.catalog_items:
-            controls.append(
-                ft.Container(
-                    padding=ft.Padding.only(top=6),
-                    alignment=ft.Alignment.CENTER,
-                    content=ft.Button(
-                        "Загрузка..." if self.catalog_loading else "Загрузить ещё",
-                        icon=ft.Icons.EXPAND_MORE,
-                        bgcolor=BG_CARD,
-                        color=TEXT,
-                        disabled=self.catalog_loading,
-                        on_click=lambda e: self._start_catalog_load(reset=False),
-                    ),
-                )
-            )
 
         return ft.Container(
             expand=True,
@@ -1149,6 +1165,7 @@ class TitleDownloaderApp:
         hist_map = {_card_key(h): h for h in self.storage.get_history()}
         cards = [self._build_poster_card(it, hist_map.get(_card_key(it))) for it in items]
         return ft.GridView(
+            key="catalog_grid",
             expand=True,
             max_extent=max_ext,
             child_aspect_ratio=ratio,
@@ -1410,11 +1427,23 @@ class TitleDownloaderApp:
             self._catalog_seq += 1
             seq = self._catalog_seq
         self.catalog_loading = True
+        added_items = []
+        in_place = (not reset) and self.active_tab == "catalog" and not self.in_detail and self._cat_grid is not None
         if reset:
             self.next_page = ""
             self.catalog_items = []
             self.catalog_status = "Поиск..." if self.query.strip() else "Загрузка каталога..."
-        if self.active_tab == "catalog" and not self.in_detail:
+            if self.active_tab == "catalog" and not self.in_detail:
+                self._rebuild_ui()
+        elif in_place:
+            if self._cat_more_btn is not None:
+                self._cat_more_btn.content = "Загрузка..."
+                self._cat_more_btn.disabled = True
+                try:
+                    self._cat_more_btn.update()
+                except Exception:
+                    pass
+        elif self.active_tab == "catalog" and not self.in_detail:
             self._rebuild_ui()
 
         try:
@@ -1448,6 +1477,7 @@ class TitleDownloaderApp:
                     k = it.get("group_key") if self.group_results else it.get("flat_key", it.get("kodik_id"))
                     if k not in seen:
                         self.catalog_items.append(it)
+                        added_items.append(it)
                         seen.add(k)
             self.next_page = data.get("next_page") or ""
             total = data.get("total", len(self.catalog_items))
@@ -1468,7 +1498,33 @@ class TitleDownloaderApp:
             if seq == self._catalog_seq:
                 self.catalog_loading = False
                 if self.active_tab == "catalog" and not self.in_detail:
-                    self._rebuild_ui()
+                    if (not reset) and self._cat_grid is not None:
+                        if added_items:
+                            hist_map = {_card_key(h): h for h in self.storage.get_history()}
+                            self._pending_posters = []
+                            new_cards = [self._build_poster_card(it, hist_map.get(_card_key(it))) for it in added_items]
+                            self._cat_grid.controls.extend(new_cards)
+                            batch = list(self._pending_posters)
+                            self._pending_posters = []
+                        else:
+                            batch = []
+                        if self._cat_status_txt is not None:
+                            self._cat_status_txt.value = self.catalog_status
+                        if self._cat_more_btn is not None:
+                            self._cat_more_btn.content = "Загрузить ещё"
+                            self._cat_more_btn.disabled = False
+                        if self._cat_more_box is not None:
+                            self._cat_more_box.visible = bool(self.next_page and self.catalog_items)
+                        try:
+                            self.page.update()
+                        except Exception:
+                            pass
+                        if batch:
+                            gen = self._ui_gen
+                            for holder, ckey, urls in batch:
+                                self.page.run_task(self._resolve_card_poster, holder, ckey, urls, gen)
+                    else:
+                        self._rebuild_ui()
 
     def _find_history_for_card(self, card: dict):
         if not card:
