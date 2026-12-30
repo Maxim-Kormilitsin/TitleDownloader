@@ -7,12 +7,10 @@ import random
 import re
 import shutil
 import socket
-import ssl
 import struct
 import tempfile
 import threading
 import time
-import urllib.request
 import uuid
 from collections import OrderedDict
 from pathlib import Path
@@ -23,11 +21,8 @@ import httpx
 _ORIG_GETADDRINFO = socket.getaddrinfo
 _DNS_LOCK = threading.RLock()
 _DNS_CACHE = {}
-_DNS_SERVERS = ("1.1.1.1", "8.8.8.8", "77.88.8.8", "9.9.9.9")
-_DOH_ENDPOINTS = (
-    "https://1.1.1.1/dns-query?name={host}&type=A",
-    "https://8.8.8.8/resolve?name={host}&type=A",
-)
+_DNS_INFLIGHT = {}
+_DNS_SERVERS = ("77.88.8.8", "77.88.8.1", "8.8.8.8", "1.1.1.1")
 
 
 def _is_ip_literal(host: str) -> bool:
@@ -40,7 +35,7 @@ def _is_ip_literal(host: str) -> bool:
     return False
 
 
-def _udp_dns_race_a(host: str, servers: tuple = _DNS_SERVERS, timeout: float = 1.4) -> list:
+def _udp_dns_race_a(host: str, servers: tuple = _DNS_SERVERS, timeout: float = 1.0) -> list:
     txid = random.randint(1, 65534)
     labels = b"".join(bytes([len(p)]) + p.encode("ascii", errors="ignore") for p in host.strip(".").split(".") if p)
     pkt = struct.pack(">HHHHHH", txid, 0x0100, 1, 0, 0, 0) + labels + b"\x00" + struct.pack(">HH", 1, 1)
@@ -105,47 +100,80 @@ def _udp_dns_race_a(host: str, servers: tuple = _DNS_SERVERS, timeout: float = 1
         sock.close()
 
 
-def _doh_resolve_a(host: str, timeout: float = 2.5) -> list:
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        urllib.request.HTTPSHandler(context=ctx),
-    )
-    for tpl in _DOH_ENDPOINTS:
-        try:
-            req = urllib.request.Request(
-                tpl.format(host=host),
-                headers={"Accept": "application/dns-json", "User-Agent": "TitleDownloader/1.0"},
-            )
-            with opener.open(req, timeout=timeout) as resp:
-                if resp.status == 200:
-                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                    ips = [
-                        str(a["data"])
-                        for a in (data.get("Answer") or [])
-                        if a.get("type") == 1 and a.get("data") and _is_ip_literal(str(a["data"]))
-                    ]
-                    if ips:
-                        return ips
-        except Exception:
-            continue
-    return []
-
-
-def _fallback_resolve_ipv4(host: str) -> list:
-    ips = _udp_dns_race_a(host, _DNS_SERVERS, timeout=1.4)
-    if ips:
-        return ips
-    return _doh_resolve_a(host, timeout=2.5)
-
-
 def _evict_dns_host(host: str):
     if not host:
         return
     with _DNS_LOCK:
         _DNS_CACHE.pop(host.strip().lower(), None)
+
+
+def _race_resolve_host(h: str, host_arg, port, family, socktype, sockproto, flags):
+    win_ev = threading.Event()
+    sys_done = threading.Event()
+    udp_done = threading.Event()
+    box = {"res": None, "v4": None}
+    lock = threading.Lock()
+
+    def _run_sys():
+        try:
+            try:
+                res = _ORIG_GETADDRINFO(host_arg, port, socket.AF_INET, socktype, sockproto, flags)
+            except OSError:
+                res = _ORIG_GETADDRINFO(host_arg, port, family, socktype, sockproto, flags)
+            if res:
+                v4 = []
+                for item in res:
+                    if item[0] == socket.AF_INET and item[4][0] not in v4:
+                        v4.append(item[4][0])
+                with lock:
+                    if box["res"] is None:
+                        box["res"] = res
+                        box["v4"] = v4 or None
+                        win_ev.set()
+        except OSError:
+            pass
+        finally:
+            sys_done.set()
+
+    def _run_udp():
+        try:
+            ips = _udp_dns_race_a(h, _DNS_SERVERS, timeout=1.5)
+            if ips:
+                with lock:
+                    if box["res"] is None:
+                        box["v4"] = ips
+                        win_ev.set()
+        except OSError:
+            pass
+        finally:
+            udp_done.set()
+
+    t_sys = threading.Thread(target=_run_sys, daemon=True)
+    t_sys.start()
+
+    deadline_grace = time.monotonic() + 0.4
+    while not win_ev.is_set() and not sys_done.is_set():
+        rem = deadline_grace - time.monotonic()
+        if rem <= 0:
+            break
+        win_ev.wait(min(0.05, rem))
+
+    if win_ev.is_set():
+        return box["res"], box["v4"]
+
+    t_udp = threading.Thread(target=_run_udp, daemon=True)
+    t_udp.start()
+
+    deadline_all = time.monotonic() + 2.6
+    while not win_ev.is_set():
+        if sys_done.is_set() and udp_done.is_set():
+            break
+        rem = deadline_all - time.monotonic()
+        if rem <= 0:
+            break
+        win_ev.wait(min(0.05, rem))
+
+    return box["res"], box["v4"]
 
 
 def _resilient_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
@@ -169,40 +197,39 @@ def _resilient_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
     now = time.monotonic()
     with _DNS_LOCK:
         cached = _DNS_CACHE.get(h)
-        if cached and now - cached[0] < 600.0:
+        if cached and now - cached[0] < 300.0:
             return [(socket.AF_INET, socktype, sockproto, "", (ip, port_num)) for ip in cached[1]]
+        inflight = _DNS_INFLIGHT.get(h)
+        if inflight is None:
+            inflight = threading.Event()
+            _DNS_INFLIGHT[h] = inflight
+            is_leader = True
+        else:
+            is_leader = False
 
-    prefer_direct_dns = bool(os.environ.get("ANDROID_ROOT") or os.environ.get("ANDROID_DATA") or os.path.exists("/system/build.prop"))
-
-    if prefer_direct_dns:
-        ips = _fallback_resolve_ipv4(h)
-        if ips:
-            with _DNS_LOCK:
-                _DNS_CACHE[h] = (time.monotonic(), ips)
-            return [(socket.AF_INET, socktype, sockproto, "", (ip, port_num)) for ip in ips]
+    if not is_leader:
+        inflight.wait(3.2)
+        with _DNS_LOCK:
+            cached = _DNS_CACHE.get(h)
+            if cached and time.monotonic() - cached[0] < 300.0:
+                return [(socket.AF_INET, socktype, sockproto, "", (ip, port_num)) for ip in cached[1]]
 
     try:
-        res = _ORIG_GETADDRINFO(h, port, socket.AF_INET, type, proto, flags)
-        ips = []
-        for item in res:
-            ip = item[4][0]
-            if ip not in ips:
-                ips.append(ip)
-        if ips:
+        res, v4 = _race_resolve_host(h, host, port, family, socktype, sockproto, flags)
+        if v4:
             with _DNS_LOCK:
-                _DNS_CACHE[h] = (time.monotonic(), ips)
+                _DNS_CACHE[h] = (time.monotonic(), v4)
+        if res:
             return res
-    except OSError:
-        pass
-
-    if not prefer_direct_dns:
-        ips = _fallback_resolve_ipv4(h)
-        if ips:
+        if v4:
+            return [(socket.AF_INET, socktype, sockproto, "", (ip, port_num)) for ip in v4]
+        raise socket.gaierror(socket.EAI_NONAME, f"DNS lookup failed for {h}")
+    finally:
+        if is_leader:
             with _DNS_LOCK:
-                _DNS_CACHE[h] = (time.monotonic(), ips)
-            return [(socket.AF_INET, socktype, sockproto, "", (ip, port_num)) for ip in ips]
-
-    return _ORIG_GETADDRINFO(host, port, family, type, proto, flags)
+                ev = _DNS_INFLIGHT.pop(h, None)
+            if ev is not None:
+                ev.set()
 
 
 socket.getaddrinfo = _resilient_getaddrinfo
@@ -894,7 +921,7 @@ class TitleClient:
             "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
         }
         limits = httpx.Limits(max_connections=48, max_keepalive_connections=20, keepalive_expiry=90.0)
-        timeout = httpx.Timeout(timeout_sec, connect=6.0)
+        timeout = httpx.Timeout(timeout_sec, connect=5.0)
         kwargs = {
             "verify": False,
             "headers": headers,
@@ -921,6 +948,18 @@ class TitleClient:
             self._client = self.create_http_client(timeout_sec=20.0)
             self._client_key = key
         return self._client
+
+    async def reset_client(self):
+        with _DNS_LOCK:
+            _DNS_CACHE.clear()
+        old = self._client
+        self._client = None
+        self._client_key = None
+        if old and not old.is_closed:
+            try:
+                await old.aclose()
+            except Exception:
+                pass
 
     async def close(self):
         if self._client and not self._client.is_closed:
@@ -978,7 +1017,7 @@ class TitleClient:
                 q["token"] = token
                 url = f"{host}{path}?{urlencode(q)}"
                 try:
-                    resp = await client.post(url, timeout=9.0)
+                    resp = await client.post(url, timeout=8.5)
                     if resp.status_code == 200:
                         data = resp.json()
                         if isinstance(data, dict) and data.get("error"):
@@ -2281,9 +2320,10 @@ class DownloadTask:
 
 
 class DownloadManager:
-    def __init__(self, storage: Storage, client: TitleClient):
+    def __init__(self, storage: Storage, client: TitleClient, on_completed=None):
         self.storage = storage
         self.client = client
+        self.on_completed = on_completed
         self.tasks = []
         self._task_map = {}
         self._scheduler_task = None
@@ -2611,6 +2651,13 @@ class DownloadManager:
             if output_path.exists():
                 task.bytes_downloaded = output_path.stat().st_size
             self._persist()
+            if self.on_completed and output_path.exists():
+                try:
+                    res = self.on_completed(str(output_path))
+                    if asyncio.iscoroutine(res):
+                        asyncio.create_task(res)
+                except Exception:
+                    pass
         except asyncio.CancelledError:
             if task.status != "cancelled":
                 task.status = "cancelled"
@@ -2775,3 +2822,109 @@ class PosterCache:
         finally:
             if self._inflight.get(cache_key) is task:
                 self._inflight.pop(cache_key, None)
+
+
+VIDEO_EXTS = {".mp4", ".ts", ".mkv", ".webm", ".m4v"}
+
+
+def _natural_sort_key(text: str) -> list:
+    return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", text or "")]
+
+
+def scan_offline_library(storage: Storage) -> list:
+    settings = storage.get_settings()
+    dl_hist = {os.path.normpath(x.get("output_path", "")): x for x in storage.get_downloads_history() if x.get("output_path")}
+    roots = []
+    for cand in (
+        settings.get("download_dir") or "",
+        str(get_app_data_dir() / "Downloads"),
+        "/storage/emulated/0/Download/TitleDownloader" if is_android_env() else "",
+    ):
+        if cand:
+            p = Path(cand)
+            norm = os.path.normpath(str(p))
+            if p.is_dir() and norm not in roots:
+                roots.append(norm)
+
+    seen_files = set()
+    groups = {}
+
+    for root_str in roots:
+        root = Path(root_str)
+        try:
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in dirnames if not d.startswith(".") and not d.startswith("td_tmp_")]
+                for fn in filenames:
+                    ext = os.path.splitext(fn)[1].lower()
+                    if ext not in VIDEO_EXTS:
+                        continue
+                    full = os.path.normpath(os.path.join(dirpath, fn))
+                    if full in seen_files:
+                        continue
+                    try:
+                        st = os.stat(full)
+                    except OSError:
+                        continue
+                    if st.st_size < 1024:
+                        continue
+                    seen_files.add(full)
+                    meta = dl_hist.get(full) or {}
+                    rel_dir = os.path.relpath(dirpath, root)
+                    if meta.get("title"):
+                        tr_p = f" [{meta['translation']}]" if meta.get("translation") else ""
+                        grp_title = f"{meta['title']}{tr_p}"
+                    elif rel_dir and rel_dir != ".":
+                        grp_title = rel_dir.replace("\\", " / ")
+                    else:
+                        grp_title = "Скачанные видео"
+
+                    season_num = int(meta.get("season") or 0)
+                    ep_num = int(meta.get("episode") or 0)
+                    if ep_num == 0:
+                        m_se = re.search(r"S(\d+)E(\d+)", fn, re.IGNORECASE)
+                        if m_se:
+                            season_num = int(m_se.group(1))
+                            ep_num = int(m_se.group(2))
+                        else:
+                            m_e = re.search(r"(?:^|[\s\-_])E(\d+)(?:[\s\-_\.]|$)", fn, re.IGNORECASE)
+                            if m_e:
+                                ep_num = int(m_e.group(1))
+
+                    if ep_num > 0:
+                        ep_label = f"S{season_num:02d}E{ep_num:02d}" if season_num > 0 else f"Серия {ep_num}"
+                    else:
+                        ep_label = os.path.splitext(fn)[0]
+
+                    entry = {
+                        "path": full,
+                        "filename": fn,
+                        "title": meta.get("title") or grp_title,
+                        "group_title": grp_title,
+                        "translation": meta.get("translation") or "",
+                        "quality": meta.get("resolved_quality") or "",
+                        "season": season_num,
+                        "episode": ep_num,
+                        "ep_label": ep_label,
+                        "size": st.st_size,
+                        "mtime": int(st.st_mtime),
+                    }
+                    groups.setdefault(grp_title, []).append(entry)
+        except OSError:
+            continue
+
+    result = []
+    for grp_title, files in groups.items():
+        files.sort(key=lambda x: (x["season"], x["episode"] if x["episode"] > 0 else 999999, _natural_sort_key(x["filename"])))
+        total_size = sum(x["size"] for x in files)
+        latest_mtime = max(x["mtime"] for x in files)
+        result.append(
+            {
+                "group_title": grp_title,
+                "count": len(files),
+                "total_size": total_size,
+                "latest_mtime": latest_mtime,
+                "files": files,
+            }
+        )
+    result.sort(key=lambda x: x["latest_mtime"], reverse=True)
+    return result

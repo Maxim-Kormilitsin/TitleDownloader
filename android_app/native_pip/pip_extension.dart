@@ -49,6 +49,12 @@ class TitlePipService extends FletService {
                 "height": map["height"] ?? 9,
               }) ??
               false;
+        case "scan_media":
+          final map = args is Map ? args : const {};
+          return await _channel.invokeMethod<bool>("scan_media", {
+                "path": map["path"] ?? "",
+              }) ??
+              false;
         default:
           return false;
       }

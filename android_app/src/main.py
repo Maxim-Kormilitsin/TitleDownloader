@@ -22,6 +22,7 @@ try:
         format_time,
         get_default_downloads_dir,
         is_android_env,
+        scan_offline_library,
     )
     from pip_service import TitlePip
 except ImportError:
@@ -39,6 +40,7 @@ except ImportError:
         format_time,
         get_default_downloads_dir,
         is_android_env,
+        scan_offline_library,
     )
     from src.pip_service import TitlePip
 
@@ -152,11 +154,12 @@ class TitleDownloaderApp:
         self.storage = Storage()
         self.client = TitleClient(self.storage)
         self.poster_cache = PosterCache(self.client)
-        self.downloader = DownloadManager(self.storage, self.client)
+        self.downloader = DownloadManager(self.storage, self.client, on_completed=self._on_download_completed)
 
         self.active_tab = "catalog"
         self.prev_tab = "catalog"
         self.in_detail = False
+        self.dl_subtab = "queue"
 
         self.query = ""
         self.search_mode = "title"
@@ -169,6 +172,8 @@ class TitleDownloaderApp:
         self.next_page = ""
         self.catalog_loading = False
         self.catalog_status = "Загрузка каталога..."
+        self._catalog_task = None
+        self._catalog_seq = 0
 
         self.current_card = None
         self.current_tr_idx = 0
@@ -443,23 +448,32 @@ class TitleDownloaderApp:
 
     async def _initial_load(self):
         t0 = time.monotonic()
-        cat_task = asyncio.create_task(self._load_catalog(reset=True))
+        cat_task = self._start_catalog_load(reset=True, force_reset_client=False, auto_retry=True)
         try:
-            await asyncio.wait_for(asyncio.shield(cat_task), timeout=2.2)
+            await asyncio.wait_for(asyncio.shield(cat_task), timeout=1.8)
         except Exception:
             pass
         elapsed = time.monotonic() - t0
-        if elapsed < 0.65:
-            await asyncio.sleep(0.65 - elapsed)
+        if elapsed < 0.55:
+            await asyncio.sleep(0.55 - elapsed)
         self._hide_splash()
         try:
             await cat_task
         except Exception:
             pass
+        if self.catalog_items:
+            try:
+                await self.client.warmup()
+            except Exception:
+                pass
+
+    async def _on_download_completed(self, output_path: str):
         try:
-            await self.client.warmup()
+            await self.pip_service.scan_media(output_path)
         except Exception:
             pass
+        if self.active_tab == "downloads" and self.dl_subtab == "offline" and not self.in_detail:
+            self._rebuild_ui()
 
     def _hide_splash(self):
         if not self.splash_visible:
@@ -523,9 +537,9 @@ class TitleDownloaderApp:
             try:
                 active = self.downloader.active_count()
                 self._update_dl_badges(active)
-                if self.active_tab == "downloads" and not self.in_detail and self._dl_list_holder is not None:
+                if self.active_tab == "downloads" and self.dl_subtab == "queue" and not self.in_detail and self._dl_list_holder is not None:
                     self._sync_downloads_ui()
-                await asyncio.sleep(1.0 if (active > 0 or self.active_tab == "downloads") else 4.0)
+                await asyncio.sleep(1.0 if (active > 0 or (self.active_tab == "downloads" and self.dl_subtab == "queue")) else 4.0)
             except asyncio.CancelledError:
                 break
             except Exception:
@@ -758,7 +772,7 @@ class TitleDownloaderApp:
             content_padding=ft.Padding.symmetric(horizontal=12, vertical=8),
             expand=True,
             on_change=lambda e: setattr(self, "query", e.control.value or ""),
-            on_submit=lambda e: self.page.run_task(self._load_catalog, True),
+            on_submit=lambda e: self._start_catalog_load(reset=True),
         )
 
         top_rows = []
@@ -784,7 +798,7 @@ class TitleDownloaderApp:
                     bgcolor=ACCENT,
                     icon_color="#ffffff",
                     tooltip="Поиск",
-                    on_click=lambda e: self.page.run_task(self._load_catalog, True),
+                    on_click=lambda e: self._start_catalog_load(reset=True),
                 ),
                 ft.IconButton(
                     icon=ft.Icons.TUNE,
@@ -898,17 +912,41 @@ class TitleDownloaderApp:
                 ),
             )
         elif not self.catalog_items:
+            off_groups = scan_offline_library(self.storage)
+            off_total = sum(g["count"] for g in off_groups)
+            empty_btns = [
+                ft.Button(
+                    "Обновить каталог",
+                    icon=ft.Icons.REFRESH,
+                    bgcolor=ACCENT,
+                    color="#ffffff",
+                    on_click=lambda e: self._start_catalog_load(reset=True, force_reset_client=True),
+                ),
+            ]
+            if off_total > 0:
+                empty_btns.append(
+                    ft.Button(
+                        f"Смотреть офлайн ({off_total})",
+                        icon=ft.Icons.OFFLINE_PIN,
+                        bgcolor=GREEN,
+                        color="#052e16",
+                        on_click=self._open_offline_tab,
+                    )
+                )
+            err_hint = self.catalog_status if self.catalog_status.startswith("Ошибка") else "Проверьте подключение к интернету или фильтры"
             body_area = ft.Container(
                 expand=True,
                 alignment=ft.Alignment.CENTER,
+                padding=ft.Padding.symmetric(horizontal=16),
                 content=ft.Column(
                     alignment=ft.MainAxisAlignment.CENTER,
                     horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                     spacing=10,
                     controls=[
-                        ft.Icon(ft.Icons.SEARCH_OFF, size=44, color=TEXT_DIM),
-                        ft.Text("Ничего не найдено", size=14, color=TEXT_DIM),
-                        ft.Button("Обновить каталог", bgcolor=ACCENT, color="#ffffff", on_click=lambda e: self.page.run_task(self._load_catalog, True)),
+                        ft.Icon(ft.Icons.CLOUD_OFF if self.catalog_status.startswith("Ошибка") else ft.Icons.SEARCH_OFF, size=44, color=TEXT_DIM),
+                        ft.Text("Каталог недоступен" if self.catalog_status.startswith("Ошибка") else "Ничего не найдено", size=15, weight=ft.FontWeight.W_600, color=TEXT),
+                        ft.Text(err_hint, size=12, color=TEXT_DIM, text_align=ft.TextAlign.CENTER, max_lines=3, overflow=ft.TextOverflow.ELLIPSIS),
+                        ft.Row(wrap=True, alignment=ft.MainAxisAlignment.CENTER, spacing=8, run_spacing=8, controls=empty_btns),
                     ],
                 ),
             )
@@ -930,7 +968,7 @@ class TitleDownloaderApp:
                         bgcolor=BG_CARD,
                         color=TEXT,
                         disabled=self.catalog_loading,
-                        on_click=lambda e: self.page.run_task(self._load_catalog, False),
+                        on_click=lambda e: self._start_catalog_load(reset=False),
                     ),
                 )
             )
@@ -1146,22 +1184,30 @@ class TitleDownloaderApp:
             self._search_field.hint_text = SEARCH_HINTS.get(self.search_mode, SEARCH_HINTS["title"])
         self.page.update()
 
+    def _open_offline_tab(self, e=None):
+        self.dl_subtab = "offline"
+        if self.in_detail:
+            self.page.run_task(self._exit_detail_and_switch, "downloads")
+            return
+        self.active_tab = "downloads"
+        self._rebuild_ui()
+
     def _on_type_change(self, e):
         self.filter_types = e.control.value if e.control.value is not None else "anime-serial,anime"
-        self.page.run_task(self._load_catalog, True)
+        self._start_catalog_load(reset=True)
 
     def _on_sort_change(self, e):
         self.filter_sort = e.control.value or "updated_at"
-        self.page.run_task(self._load_catalog, True)
+        self._start_catalog_load(reset=True)
 
     def _on_tr_type_change(self, e):
         self.filter_tr_type = e.control.value or ""
-        self.page.run_task(self._load_catalog, True)
+        self._start_catalog_load(reset=True)
 
     def _on_group_change(self, e):
         self.group_results = bool(e.control.value)
         self.storage.update_settings({"group_results": self.group_results})
-        self.page.run_task(self._load_catalog, True)
+        self._start_catalog_load(reset=True)
 
     def _reset_filters(self, e):
         self.query = ""
@@ -1169,46 +1215,72 @@ class TitleDownloaderApp:
         self.filter_types = "anime-serial,anime"
         self.filter_sort = "updated_at"
         self.filter_tr_type = ""
-        self.page.run_task(self._load_catalog, True)
+        self._start_catalog_load(reset=True, force_reset_client=True)
 
-    async def _load_catalog(self, reset: bool = True):
-        if self.catalog_loading:
-            return
+    def _start_catalog_load(self, reset: bool = True, force_reset_client: bool = False, auto_retry: bool = False):
+        self._catalog_seq += 1
+        seq = self._catalog_seq
+        prev = self._catalog_task
+        if prev is not None and not prev.done():
+            prev.cancel()
+        task = self.page.run_task(self._load_catalog, reset, force_reset_client, auto_retry, seq)
+        self._catalog_task = task
+        return task
+
+    async def _fetch_catalog_page(self, reset: bool) -> dict:
+        q = self.query.strip()
+        if q:
+            sort_val = "imdb_rating" if self.filter_sort == "updated_at" else self.filter_sort
+            return await self.client.search(
+                query=q,
+                mode=self.search_mode,
+                types=self.filter_types if self.search_mode == "title" else "",
+                translation_type=self.filter_tr_type,
+                sort=sort_val,
+                limit=48,
+                next_page="" if reset else self.next_page,
+                group=self.group_results,
+            )
+        return await self.client.catalog(
+            types=self.filter_types,
+            sort=self.filter_sort,
+            translation_type=self.filter_tr_type,
+            limit=36,
+            next_page="" if reset else self.next_page,
+            group=self.group_results,
+        )
+
+    async def _load_catalog(self, reset: bool = True, force_reset_client: bool = False, auto_retry: bool = False, seq: int = 0):
+        if seq == 0:
+            self._catalog_seq += 1
+            seq = self._catalog_seq
         self.catalog_loading = True
         if reset:
             self.next_page = ""
             self.catalog_items = []
             self.catalog_status = "Поиск..." if self.query.strip() else "Загрузка каталога..."
-            if self.active_tab == "catalog" and not self.in_detail:
-                self._rebuild_ui()
-        else:
-            if self.active_tab == "catalog" and not self.in_detail:
-                self._rebuild_ui()
+        if self.active_tab == "catalog" and not self.in_detail:
+            self._rebuild_ui()
 
         try:
+            if force_reset_client:
+                await self.client.reset_client()
             q = self.query.strip()
-            if q:
-                sort_val = "imdb_rating" if self.filter_sort == "updated_at" else self.filter_sort
-                data = await self.client.search(
-                    query=q,
-                    mode=self.search_mode,
-                    types=self.filter_types if self.search_mode == "title" else "",
-                    translation_type=self.filter_tr_type,
-                    sort=sort_val,
-                    limit=48,
-                    next_page="" if reset else self.next_page,
-                    group=self.group_results,
-                )
-            else:
-                data = await self.client.catalog(
-                    types=self.filter_types,
-                    sort=self.filter_sort,
-                    translation_type=self.filter_tr_type,
-                    limit=36,
-                    next_page="" if reset else self.next_page,
-                    group=self.group_results,
-                )
+            try:
+                data = await asyncio.wait_for(self._fetch_catalog_page(reset), timeout=11.0)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                if not auto_retry or seq != self._catalog_seq:
+                    raise
+                await self.client.reset_client()
+                await asyncio.sleep(0.55)
+                if seq != self._catalog_seq:
+                    return
+                data = await asyncio.wait_for(self._fetch_catalog_page(reset), timeout=9.0)
 
+            if seq != self._catalog_seq:
+                return
             new_items = data.get("items") or []
             if reset:
                 self.catalog_items = new_items
@@ -1225,13 +1297,23 @@ class TitleDownloaderApp:
             self.next_page = data.get("next_page") or ""
             total = data.get("total", len(self.catalog_items))
             self.catalog_status = f"Показано {len(self.catalog_items)} (всего ~{total})" if not q else f"Найдено: {len(self.catalog_items)}"
+        except asyncio.CancelledError:
+            return
+        except asyncio.TimeoutError:
+            if seq != self._catalog_seq:
+                return
+            self.catalog_status = "Ошибка: сервер каталога не ответил вовремя"
+            self._toast("Сервер каталога не ответил. Нажмите «Обновить каталог» или перейдите в офлайн.", "#7f1d1d")
         except Exception as e:
+            if seq != self._catalog_seq:
+                return
             self.catalog_status = f"Ошибка: {e}"
             self._toast(str(e), "#7f1d1d")
         finally:
-            self.catalog_loading = False
-            if self.active_tab == "catalog" and not self.in_detail:
-                self._rebuild_ui()
+            if seq == self._catalog_seq:
+                self.catalog_loading = False
+                if self.active_tab == "catalog" and not self.in_detail:
+                    self._rebuild_ui()
 
     def _find_history_for_card(self, card: dict):
         if not card:
@@ -1389,41 +1471,57 @@ class TitleDownloaderApp:
         card = self.current_card
         tr = self._current_tr()
         season = self._current_season()
-        bookmarked = self.storage.is_bookmarked(card)
+        is_offline = bool(card.get("is_offline"))
+        bookmarked = False if is_offline else self.storage.is_bookmarked(card)
         pad = 12 if is_land else 10
 
-        header = ft.Row(
-            spacing=6,
-            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    icon_color=TEXT,
-                    tooltip="Назад",
-                    on_click=lambda e: self.page.run_task(self._go_back_from_detail),
-                ),
-                ft.Column(
-                    spacing=1,
-                    expand=True,
-                    controls=[
-                        ft.Text(card.get("title") or "Тайтл", size=15 if is_land else 14, weight=ft.FontWeight.W_700, color=TEXT, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                        ft.Text(
-                            card.get("title_orig") or "",
-                            size=11,
-                            color=TEXT_DIM,
-                            max_lines=1,
-                            overflow=ft.TextOverflow.ELLIPSIS,
-                            visible=bool(card.get("title_orig")),
-                        ),
-                    ],
-                ),
+        header_controls = [
+            ft.IconButton(
+                icon=ft.Icons.ARROW_BACK,
+                icon_color=TEXT,
+                tooltip="Назад",
+                on_click=lambda e: self.page.run_task(self._go_back_from_detail),
+            ),
+            ft.Column(
+                spacing=1,
+                expand=True,
+                controls=[
+                    ft.Text(card.get("title") or "Тайтл", size=15 if is_land else 14, weight=ft.FontWeight.W_700, color=TEXT, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                    ft.Text(
+                        card.get("title_orig") or "",
+                        size=11,
+                        color=TEXT_DIM,
+                        max_lines=1,
+                        overflow=ft.TextOverflow.ELLIPSIS,
+                        visible=bool(card.get("title_orig")),
+                    ),
+                ],
+            ),
+        ]
+        if is_offline:
+            header_controls.append(
+                ft.Container(
+                    bgcolor="#14532d",
+                    border=ft.Border.all(1, GREEN),
+                    border_radius=8,
+                    padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+                    content=ft.Text("Офлайн", size=11, weight=ft.FontWeight.W_600, color="#bbf7d0"),
+                )
+            )
+        else:
+            header_controls.append(
                 ft.IconButton(
                     icon=ft.Icons.BOOKMARK if bookmarked else ft.Icons.BOOKMARK_BORDER,
                     icon_color=AMBER if bookmarked else TEXT_DIM,
                     tooltip="В закладки",
                     on_click=self._toggle_bookmark,
-                ),
-            ],
+                )
+            )
+
+        header = ft.Row(
+            spacing=6,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=header_controls,
         )
 
         if self.detail_loading:
@@ -1456,31 +1554,25 @@ class TitleDownloaderApp:
                 content=ft.Column(expand=True, spacing=8, controls=[header, loading_box]),
             )
 
-        sidebar_w = 216 if (is_land and bucket == "wide") else (174 if (is_land and bucket == "medium") else (68 if is_land else 0))
-        content_w = max(300.0, w - sidebar_w - pad * 2)
-        if is_land:
-            left_w = content_w * 0.58
-            player_h = max(185, min(int(left_w * 9 / 16), int(h * 0.58)))
-        else:
-            player_h = max(185, min(int(content_w * 9 / 16), int(h * 0.36)))
-
-        player_box = self._build_player_box(card, tr, season, player_h)
+        player_box = self._build_player_box(card, tr, season)
         controls_bar = self._build_player_toolbar(card, tr, season)
         meta_block = self._build_meta_block(card)
-        tr_section = self._build_translations_section(card, is_land)
+        tr_section = ft.Container(visible=False) if is_offline else self._build_translations_section(card, is_land)
         ep_section = self._build_episodes_section(card, tr, season, is_land)
 
         if is_land:
-            left_col = ft.Column(
-                expand=3,
+            left_below = ft.Column(
+                expand=2,
                 scroll=ft.ScrollMode.AUTO,
                 spacing=10,
-                controls=[
-                    player_box,
-                    controls_bar,
-                    meta_block,
-                ],
+                controls=[controls_bar, meta_block],
             )
+            left_col = ft.Column(
+                expand=3,
+                spacing=8,
+                controls=[player_box, left_below],
+            )
+            right_controls = [ep_section] if is_offline else [tr_section, ep_section]
             right_col = ft.Container(
                 expand=2,
                 bgcolor=BG_ELEV,
@@ -1491,7 +1583,7 @@ class TitleDownloaderApp:
                     expand=True,
                     scroll=ft.ScrollMode.AUTO,
                     spacing=12,
-                    controls=[tr_section, ep_section],
+                    controls=right_controls,
                 ),
             )
             body = ft.Row(
@@ -1505,46 +1597,38 @@ class TitleDownloaderApp:
             self._detail_refs = {
                 "is_land": True,
                 "pad": pad,
-                "normal_player_h": player_h,
                 "detail_pad": detail_pad,
                 "outer_col": outer_col,
-                "header": header,
+                "body_row": body,
+                "left_col": left_col,
                 "player_box": player_box,
-                "scroll_col": left_col,
-                "hide_in_pip": [header, controls_bar, meta_block, right_col],
+                "hide_in_pip": [header, left_below, right_col],
             }
             return detail_pad
         else:
             bottom_spacer = ft.Container(height=16)
-            body = ft.Column(
-                expand=True,
+            rest_controls = [controls_bar, ep_section, meta_block, bottom_spacer] if is_offline else [controls_bar, tr_section, ep_section, meta_block, bottom_spacer]
+            rest_scroll = ft.Column(
+                expand=5,
                 scroll=ft.ScrollMode.AUTO,
                 spacing=12,
-                controls=[
-                    player_box,
-                    controls_bar,
-                    tr_section,
-                    ep_section,
-                    meta_block,
-                    bottom_spacer,
-                ],
+                controls=rest_controls,
             )
-            outer_col = ft.Column(expand=True, spacing=8, controls=[header, body])
+            outer_col = ft.Column(expand=True, spacing=8, controls=[header, player_box, rest_scroll])
             detail_pad = ft.Container(expand=True, padding=ft.Padding.all(pad), content=outer_col)
             self._detail_refs = {
                 "is_land": False,
                 "pad": pad,
-                "normal_player_h": player_h,
                 "detail_pad": detail_pad,
                 "outer_col": outer_col,
-                "header": header,
+                "body_row": None,
+                "left_col": None,
                 "player_box": player_box,
-                "scroll_col": body,
-                "hide_in_pip": [header, controls_bar, tr_section, ep_section, meta_block, bottom_spacer],
+                "hide_in_pip": [header, rest_scroll],
             }
             return detail_pad
 
-    def _build_player_box(self, card: dict, tr: dict, season: dict, player_h: int) -> ft.Container:
+    def _build_player_box(self, card: dict, tr: dict, season: dict) -> ft.Container:
         if self.video_control is not None and not self.player_loading:
             inner = self.video_control
         elif self.player_loading:
@@ -1634,15 +1718,16 @@ class TitleDownloaderApp:
             inner = ft.Stack(expand=True, fit=ft.StackFit.EXPAND, controls=bg_layers)
 
         return ft.Container(
-            height=player_h,
+            expand=3,
             bgcolor="#000000",
-            border_radius=12,
+            border_radius=ft.BorderRadius.all(12),
             border=ft.Border.all(1, BORDER),
             clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
             content=inner,
         )
 
     def _build_player_toolbar(self, card: dict, tr: dict, season: dict) -> ft.Control:
+        is_offline = bool(card.get("is_offline"))
         items = []
         if season and season.get("episodes") and self.current_ep:
             items.append(
@@ -1705,35 +1790,36 @@ class TitleDownloaderApp:
                 )
             )
 
-        if self.current_ep:
-            items.append(
-                ft.Button(
-                    "Скачать MP4",
-                    icon=ft.Icons.DOWNLOAD,
-                    bgcolor=GREEN,
-                    color="#052e16",
-                    on_click=lambda e: self._download_current_ep(),
+        if not is_offline:
+            if self.current_ep:
+                items.append(
+                    ft.Button(
+                        "Скачать MP4",
+                        icon=ft.Icons.DOWNLOAD,
+                        bgcolor=GREEN,
+                        color="#052e16",
+                        on_click=lambda e: self._download_current_ep(),
+                    )
                 )
-            )
-        elif tr and not (tr.get("seasons") or []) and tr.get("link"):
-            items.append(
-                ft.Button(
-                    "Скачать MP4",
-                    icon=ft.Icons.DOWNLOAD,
-                    bgcolor=GREEN,
-                    color="#052e16",
-                    on_click=lambda e: self._enqueue_episodes([{"season": 0, "episode": 1, "url": tr["link"]}]),
+            elif tr and not (tr.get("seasons") or []) and tr.get("link"):
+                items.append(
+                    ft.Button(
+                        "Скачать MP4",
+                        icon=ft.Icons.DOWNLOAD,
+                        bgcolor=GREEN,
+                        color="#052e16",
+                        on_click=lambda e: self._enqueue_episodes([{"season": 0, "episode": 1, "url": tr["link"]}]),
+                    )
                 )
-            )
 
-        if self.current_stream_url:
-            items.append(
-                ft.OutlinedButton(
-                    "Копировать M3U8",
-                    icon=ft.Icons.LINK,
-                    on_click=lambda e: self.page.run_task(self._copy_text, self.current_stream_url, "Ссылка M3U8 скопирована"),
+            if self.current_stream_url:
+                items.append(
+                    ft.OutlinedButton(
+                        "Копировать M3U8",
+                        icon=ft.Icons.LINK,
+                        on_click=lambda e: self.page.run_task(self._copy_text, self.current_stream_url, "Ссылка M3U8 скопирована"),
+                    )
                 )
-            )
 
         rows = []
         if self.player_info_text:
@@ -1884,8 +1970,25 @@ class TitleDownloaderApp:
 
         eps = season.get("episodes") if season else []
         s_num = season["season"] if season else 0
+        is_offline = bool(card.get("is_offline"))
         saved_hist = self._find_history_for_card(card)
         prog_map = (saved_hist or {}).get("episodes_progress") or {}
+
+        ep_head_controls = [
+            ft.Text(f"Скачанные серии ({len(eps)})" if is_offline else f"Серии ({len(eps)})", size=13, weight=ft.FontWeight.W_700, color=TEXT),
+        ]
+        if not is_offline:
+            ep_head_controls.append(
+                ft.Container(
+                    bgcolor=ACCENT_SOFT if self.select_mode else BG_CARD,
+                    border=ft.Border.all(1, ACCENT if self.select_mode else BORDER),
+                    border_radius=8,
+                    padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+                    ink=True,
+                    on_click=self._toggle_select_mode,
+                    content=ft.Text("Режим выбора: ВКЛ" if self.select_mode else "Выбрать для скачивания", size=11, color="#c7d2fe" if self.select_mode else TEXT_DIM),
+                )
+            )
 
         controls.append(
             ft.Row(
@@ -1893,22 +1996,11 @@ class TitleDownloaderApp:
                 spacing=6,
                 run_spacing=6,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                controls=[
-                    ft.Text(f"Серии ({len(eps)})", size=13, weight=ft.FontWeight.W_700, color=TEXT),
-                    ft.Container(
-                        bgcolor=ACCENT_SOFT if self.select_mode else BG_CARD,
-                        border=ft.Border.all(1, ACCENT if self.select_mode else BORDER),
-                        border_radius=8,
-                        padding=ft.Padding.symmetric(horizontal=8, vertical=4),
-                        ink=True,
-                        on_click=self._toggle_select_mode,
-                        content=ft.Text("Режим выбора: ВКЛ" if self.select_mode else "Выбрать для скачивания", size=11, color="#c7d2fe" if self.select_mode else TEXT_DIM),
-                    ),
-                ],
+                controls=ep_head_controls,
             )
         )
 
-        if self.select_mode:
+        if self.select_mode and not is_offline:
             rf = ft.TextField(value=self.range_from_val, label="От", width=64, dense=True, bgcolor=BG, border=INPUT_BORDER, text_size=12, keyboard_type=ft.KeyboardType.NUMBER, on_change=lambda e: setattr(self, "range_from_val", e.control.value or ""))
             rt = ft.TextField(value=self.range_to_val, label="До", width=64, dense=True, bgcolor=BG, border=INPUT_BORDER, text_size=12, keyboard_type=ft.KeyboardType.NUMBER, on_change=lambda e: setattr(self, "range_to_val", e.control.value or ""))
             controls.append(
@@ -1953,37 +2045,51 @@ class TitleDownloaderApp:
                 brd = BORDER
                 fg = TEXT
 
-            ep_pills.append(
-                ft.Container(
-                    width=54,
-                    height=38,
-                    bgcolor=bg,
-                    border=ft.Border.all(1, brd),
-                    border_radius=8,
-                    alignment=ft.Alignment.CENTER,
-                    ink=True,
-                    on_click=lambda e, sn=s_num, ep_obj=ep: self._on_episode_tap(sn, ep_obj),
-                    content=ft.Text(str(ep_num), size=12, weight=ft.FontWeight.W_600, color=fg),
+            if is_offline and ep.get("label"):
+                ep_pills.append(
+                    ft.Container(
+                        bgcolor=bg,
+                        border=ft.Border.all(1, brd),
+                        border_radius=8,
+                        padding=ft.Padding.symmetric(horizontal=10, vertical=8),
+                        ink=True,
+                        on_click=lambda e, sn=s_num, ep_obj=ep: self._on_episode_tap(sn, ep_obj),
+                        content=ft.Text(ep["label"], size=12, weight=ft.FontWeight.W_600, color=fg, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                    )
                 )
-            )
+            else:
+                ep_pills.append(
+                    ft.Container(
+                        width=54,
+                        height=38,
+                        bgcolor=bg,
+                        border=ft.Border.all(1, brd),
+                        border_radius=8,
+                        alignment=ft.Alignment.CENTER,
+                        ink=True,
+                        on_click=lambda e, sn=s_num, ep_obj=ep: self._on_episode_tap(sn, ep_obj),
+                        content=ft.Text(str(ep_num), size=12, weight=ft.FontWeight.W_600, color=fg),
+                    )
+                )
 
         controls.append(ft.Row(wrap=True, spacing=6, run_spacing=6, controls=ep_pills))
 
-        batch_btns = [
-            ft.Button(
-                f"Скачать выбранные ({len(self.selected_eps)})" if self.selected_eps else "Скачать сезон",
-                icon=ft.Icons.DOWNLOAD,
-                bgcolor=GREEN,
-                color="#052e16",
-                on_click=self._download_selected_or_season,
-            ),
-            ft.OutlinedButton(
-                "Экспорт M3U8",
-                icon=ft.Icons.LINK,
-                on_click=lambda e: self.page.run_task(self._export_selected_or_season),
-            ),
-        ]
-        controls.append(ft.Row(wrap=True, spacing=8, run_spacing=8, controls=batch_btns))
+        if not is_offline:
+            batch_btns = [
+                ft.Button(
+                    f"Скачать выбранные ({len(self.selected_eps)})" if self.selected_eps else "Скачать сезон",
+                    icon=ft.Icons.DOWNLOAD,
+                    bgcolor=GREEN,
+                    color="#052e16",
+                    on_click=self._download_selected_or_season,
+                ),
+                ft.OutlinedButton(
+                    "Экспорт M3U8",
+                    icon=ft.Icons.LINK,
+                    on_click=lambda e: self.page.run_task(self._export_selected_or_season),
+                ),
+            ]
+            controls.append(ft.Row(wrap=True, spacing=8, run_spacing=8, controls=batch_btns))
         return ft.Column(spacing=8, controls=controls)
 
     def _toggle_all_translations(self, e):
@@ -2109,24 +2215,38 @@ class TitleDownloaderApp:
         self._rebuild_ui()
 
         try:
-            info = await self.client.extract_video_links(embed_url, force_refresh=force_refresh)
-            if my_seq != self.play_seq or not self.in_detail:
-                return
-            self.current_qualities = info.get("qualities") or []
-            def_q = self.storage.get_settings().get("default_quality", "max")
-            chosen = choose_quality(self.current_qualities, def_q)
-            if not chosen:
-                raise ApiError("Не найдено доступного качества видео")
-            self.current_quality = chosen["quality"]
-            self.current_stream_url = chosen["url"]
-            tr = self._current_tr()
-            tr_name = tr.get("translation_title", "") if tr else ""
-            ep_tag = f"S{season:02d}E{episode:02d}" if season else f"E{episode:02d}"
-            resume_note = f" · с {format_time(self.pending_seek_sec)}" if self.pending_seek_sec > 5 else ""
-            self.player_info_text = f"{tr_name} · {ep_tag} · {chosen['label']}{resume_note}"
-            self._mount_video_widget(chosen["url"], my_seq)
-            self._save_current_history(force_time=self.pending_seek_sec)
-            self._prefetch_next_episode()
+            is_offline = bool(self.current_card and self.current_card.get("is_offline")) or os.path.exists(embed_url)
+            if is_offline:
+                if not os.path.exists(embed_url):
+                    raise ApiError("Локальный файл не найден на устройстве")
+                self.current_quality = "local"
+                cur_s = self._current_season()
+                ep_meta = next((x for x in (cur_s.get("episodes") if cur_s else []) if x["episode"] == episode), None)
+                ep_tag = (ep_meta or {}).get("label") or (f"S{season:02d}E{episode:02d}" if season else f"E{episode:02d}")
+                q_part = f" · {ep_meta['quality']}" if (ep_meta and ep_meta.get("quality")) else ""
+                resume_note = f" · с {format_time(self.pending_seek_sec)}" if self.pending_seek_sec > 5 else ""
+                self.player_info_text = f"Офлайн · {ep_tag}{q_part}{resume_note}"
+                self._mount_video_widget(embed_url, my_seq)
+                self._save_current_history(force_time=self.pending_seek_sec)
+            else:
+                info = await self.client.extract_video_links(embed_url, force_refresh=force_refresh)
+                if my_seq != self.play_seq or not self.in_detail:
+                    return
+                self.current_qualities = info.get("qualities") or []
+                def_q = self.storage.get_settings().get("default_quality", "max")
+                chosen = choose_quality(self.current_qualities, def_q)
+                if not chosen:
+                    raise ApiError("Не найдено доступного качества видео")
+                self.current_quality = chosen["quality"]
+                self.current_stream_url = chosen["url"]
+                tr = self._current_tr()
+                tr_name = tr.get("translation_title", "") if tr else ""
+                ep_tag = f"S{season:02d}E{episode:02d}" if season else f"E{episode:02d}"
+                resume_note = f" · с {format_time(self.pending_seek_sec)}" if self.pending_seek_sec > 5 else ""
+                self.player_info_text = f"{tr_name} · {ep_tag} · {chosen['label']}{resume_note}"
+                self._mount_video_widget(chosen["url"], my_seq)
+                self._save_current_history(force_time=self.pending_seek_sec)
+                self._prefetch_next_episode()
         except Exception as e:
             if my_seq != self.play_seq:
                 return
@@ -2155,15 +2275,15 @@ class TitleDownloaderApp:
         )
 
     def _mount_video_widget(self, media_url: str, seq_id: int):
+        is_local = os.path.exists(media_url)
         settings = self.storage.get_settings()
         mpv_props = {}
-        if settings.get("network_mode") == "proxy" and (settings.get("proxy_url") or "").strip():
+        if not is_local and settings.get("network_mode") == "proxy" and (settings.get("proxy_url") or "").strip():
             mpv_props["http-proxy"] = settings["proxy_url"].strip()
         cfg = fv.VideoConfiguration(
             enable_hardware_acceleration=True,
             mpv_properties=mpv_props or None,
         )
-        is_local = os.path.exists(media_url)
         headers = None if is_local else {"User-Agent": USER_AGENT}
         self.video_started_at = time.monotonic()
         self.in_fullscreen = False
@@ -2198,33 +2318,40 @@ class TitleDownloaderApp:
         if seq_id != self.play_seq:
             return
         self.in_fullscreen = False
-        self._suppress_resize_until = time.monotonic() + 0.9
+        self._suppress_resize_until = time.monotonic() + 1.4
         self.page.run_task(self._post_fullscreen_check, seq_id)
 
     async def _post_fullscreen_check(self, seq_id: int):
-        await asyncio.sleep(0.95)
+        await asyncio.sleep(1.45)
         if seq_id != self.play_seq or self.in_fullscreen or self.in_pip or not self.alive:
             return
         is_land, bucket, w, h = self._layout_mode()
-        prev_orient = self._last_layout_bucket[:2] if self._last_layout_bucket else (is_land, bucket)
-        if (is_land, bucket) != prev_orient:
+        prev_is_land = self._last_layout_bucket[0] if self._last_layout_bucket else is_land
+        if is_land != prev_is_land:
             if self.video_control is not None and self.last_pos_sec > 2:
                 self.pending_seek_sec = self.last_pos_sec
                 self.video_started_at = time.monotonic()
             self._rebuild_ui()
+        else:
+            self._last_layout_bucket = (is_land, bucket, int(w // 80), int(h // 80))
+
+    async def _apply_pending_seek(self, seq_id: int):
+        if seq_id != self.play_seq or self.video_control is None or self.pending_seek_sec <= 3:
+            return
+        target = self.pending_seek_sec
+        self.pending_seek_sec = 0
+        try:
+            await asyncio.sleep(0.15)
+            if seq_id == self.play_seq and self.video_control is not None:
+                await self.video_control.seek(ft.Duration(seconds=target))
+        except Exception:
+            pass
 
     async def _on_video_loaded(self, seq_id: int):
         if seq_id != self.play_seq or self.video_control is None:
             return
-        if self.pending_seek_sec > 5:
-            target = self.pending_seek_sec
-            self.pending_seek_sec = 0
-            try:
-                await asyncio.sleep(0.25)
-                if seq_id == self.play_seq and self.video_control is not None:
-                    await self.video_control.seek(ft.Duration(seconds=target))
-            except Exception:
-                pass
+        if self.pending_seek_sec > 3 and self.last_dur_sec > 0:
+            await self._apply_pending_seek(seq_id)
 
     def _on_video_pos(self, e, seq_id: int):
         if seq_id != self.play_seq:
@@ -2236,6 +2363,8 @@ class TitleDownloaderApp:
         elif isinstance(pos_data, (int, float)):
             sec = int(pos_data / 1000) if pos_data > 100000 else int(pos_data)
         self.last_pos_sec = sec
+        if self.pending_seek_sec > 3 and self.last_dur_sec > 0 and sec < 3:
+            self.page.run_task(self._apply_pending_seek, seq_id)
         now = time.monotonic()
         if sec > 2 and now - self.last_history_save_ts >= 8.0:
             self.last_history_save_ts = now
@@ -2249,6 +2378,8 @@ class TitleDownloaderApp:
             self.last_dur_sec = int(dur_data.in_seconds)
         elif isinstance(dur_data, (int, float)):
             self.last_dur_sec = int(dur_data / 1000) if dur_data > 100000 else int(dur_data)
+        if self.last_dur_sec > 0 and self.pending_seek_sec > 3:
+            self.page.run_task(self._apply_pending_seek, seq_id)
 
     async def _on_video_complete(self, e, seq_id: int):
         if seq_id != self.play_seq or e.data is not True:
@@ -2322,26 +2453,20 @@ class TitleDownloaderApp:
             ctl.visible = not active
         detail_pad = refs.get("detail_pad")
         if detail_pad is not None:
-            detail_pad.padding = 0 if active else ft.Padding.all(refs.get("pad", 10))
+            detail_pad.padding = ft.Padding.all(0 if active else refs.get("pad", 10))
         outer_col = refs.get("outer_col")
         if outer_col is not None:
             outer_col.spacing = 0 if active else 8
-        scroll_col = refs.get("scroll_col")
-        if scroll_col is not None:
-            scroll_col.scroll = None if active else ft.ScrollMode.AUTO
-            scroll_col.spacing = 0 if active else (10 if refs.get("is_land") else 12)
+        body_row = refs.get("body_row")
+        if body_row is not None:
+            body_row.spacing = 0 if active else 12
+        left_col = refs.get("left_col")
+        if left_col is not None:
+            left_col.spacing = 0 if active else 8
         pbox = refs.get("player_box")
         if pbox is not None:
-            if active:
-                pbox.height = None
-                pbox.expand = True
-                pbox.border_radius = 0
-                pbox.border = None
-            else:
-                pbox.expand = False
-                pbox.height = refs.get("normal_player_h", 220)
-                pbox.border_radius = 12
-                pbox.border = ft.Border.all(1, BORDER)
+            pbox.border_radius = ft.BorderRadius.all(0 if active else 12)
+            pbox.border = ft.Border.all(0, "#000000") if active else ft.Border.all(1, BORDER)
         try:
             self.page.update()
         except Exception:
@@ -2379,7 +2504,7 @@ class TitleDownloaderApp:
         else:
             if self.in_pip:
                 self.in_pip = False
-                self._suppress_resize_until = time.monotonic() + 0.9
+                self._suppress_resize_until = time.monotonic() + 1.5
                 self._apply_pip_visual(False)
                 self.page.run_task(self._post_fullscreen_check, self.play_seq)
 
@@ -2424,6 +2549,7 @@ class TitleDownloaderApp:
         tr = self._current_tr()
         if not tr:
             return
+        is_offline = bool(self.current_card.get("is_offline"))
         t_val = int(force_time if force_time is not None else self.last_pos_sec)
         entry = {
             "group_key": self.current_card.get("group_key"),
@@ -2441,6 +2567,8 @@ class TitleDownloaderApp:
             "episode": int(self.current_ep.get("episode") or 1),
             "time": t_val,
             "duration": int(self.last_dur_sec or 0),
+            "is_offline": is_offline,
+            "offline_path": self.current_ep.get("url", "") if is_offline else "",
         }
         self.storage.save_history_entry(entry)
 
@@ -2559,9 +2687,87 @@ class TitleDownloaderApp:
         except Exception as e:
             self._toast(f"Не удалось скопировать: {e}", "#7f1d1d")
 
+    def _set_dl_subtab(self, subtab: str):
+        if self.dl_subtab == subtab:
+            return
+        self.dl_subtab = subtab
+        self._rebuild_ui()
+
     def _build_downloads_view(self, is_land: bool, w: float) -> ft.Control:
         pad = 14 if is_land else 10
         dl_dir = self.storage.get_settings().get("download_dir", "")
+        off_groups = scan_offline_library(self.storage)
+        off_total = sum(g["count"] for g in off_groups)
+        active_cnt = self.downloader.active_count()
+        q_lbl = f"Очередь ({active_cnt})" if active_cnt > 0 else "Очередь"
+        off_lbl = f"Офлайн ({off_total})" if off_total > 0 else "Офлайн"
+
+        is_q = self.dl_subtab == "queue"
+        seg_row = ft.Row(
+            spacing=8,
+            controls=[
+                ft.Container(
+                    bgcolor=ACCENT if is_q else BG_CARD,
+                    border=ft.Border.all(1, ACCENT if is_q else BORDER),
+                    border_radius=10,
+                    padding=ft.Padding.symmetric(horizontal=14, vertical=8),
+                    ink=True,
+                    on_click=lambda e: self._set_dl_subtab("queue"),
+                    content=ft.Row(
+                        spacing=6,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Icon(ft.Icons.DOWNLOADING, size=16, color="#ffffff" if is_q else TEXT_DIM),
+                            ft.Text(q_lbl, size=12, weight=ft.FontWeight.W_600, color="#ffffff" if is_q else TEXT_DIM),
+                        ],
+                    ),
+                ),
+                ft.Container(
+                    bgcolor=ACCENT if not is_q else BG_CARD,
+                    border=ft.Border.all(1, ACCENT if not is_q else BORDER),
+                    border_radius=10,
+                    padding=ft.Padding.symmetric(horizontal=14, vertical=8),
+                    ink=True,
+                    on_click=lambda e: self._set_dl_subtab("offline"),
+                    content=ft.Row(
+                        spacing=6,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Icon(ft.Icons.OFFLINE_PIN, size=16, color="#ffffff" if not is_q else GREEN),
+                            ft.Text(off_lbl, size=12, weight=ft.FontWeight.W_600, color="#ffffff" if not is_q else TEXT),
+                        ],
+                    ),
+                ),
+            ],
+        )
+
+        if is_q:
+            action_btns = [
+                ft.OutlinedButton(
+                    "Копировать путь",
+                    icon=ft.Icons.FOLDER_COPY_OUTLINED,
+                    on_click=lambda e: self.page.run_task(self._copy_text, dl_dir, "Путь скопирован"),
+                ),
+                ft.OutlinedButton(
+                    "Очистить заверш.",
+                    icon=ft.Icons.CLEANING_SERVICES,
+                    on_click=self._clear_downloads,
+                ),
+            ]
+        else:
+            action_btns = [
+                ft.OutlinedButton(
+                    "Обновить список",
+                    icon=ft.Icons.REFRESH,
+                    on_click=lambda e: self._rebuild_ui(),
+                ),
+                ft.OutlinedButton(
+                    "Копировать путь",
+                    icon=ft.Icons.FOLDER_COPY_OUTLINED,
+                    on_click=lambda e: self.page.run_task(self._copy_text, dl_dir, "Путь скопирован"),
+                ),
+            ]
+
         header = ft.Row(
             wrap=True,
             spacing=8,
@@ -2572,36 +2778,304 @@ class TitleDownloaderApp:
                 ft.Column(
                     spacing=2,
                     controls=[
-                        ft.Text("Загрузки", size=18, weight=ft.FontWeight.W_700, color=TEXT),
+                        ft.Text("Загрузки и офлайн", size=18, weight=ft.FontWeight.W_700, color=TEXT),
                         ft.Text(dl_dir, size=11, color=TEXT_DIM, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                     ],
                 ),
-                ft.Row(
-                    spacing=6,
-                    controls=[
-                        ft.OutlinedButton(
-                            "Копировать путь",
-                            icon=ft.Icons.FOLDER_COPY_OUTLINED,
-                            on_click=lambda e: self.page.run_task(self._copy_text, dl_dir, "Путь скопирован"),
-                        ),
-                        ft.OutlinedButton(
-                            "Очистить заверш.",
-                            icon=ft.Icons.CLEANING_SERVICES,
-                            on_click=self._clear_downloads,
-                        ),
-                    ],
-                ),
+                ft.Row(wrap=True, spacing=6, run_spacing=6, controls=action_btns),
             ],
         )
-        self._dl_list_holder = ft.Container(
-            expand=True,
-            content=self._build_downloads_list_inner(),
-        )
+
+        if is_q:
+            self._dl_list_holder = ft.Container(
+                expand=True,
+                content=self._build_downloads_list_inner(),
+            )
+            body = self._dl_list_holder
+        else:
+            self._dl_list_holder = None
+            body = self._build_offline_library_inner(off_groups)
+
         return ft.Container(
             expand=True,
             padding=ft.Padding.all(pad),
-            content=ft.Column(expand=True, spacing=10, controls=[header, self._dl_list_holder]),
+            content=ft.Column(expand=True, spacing=10, controls=[header, seg_row, body]),
         )
+
+    def _build_offline_library_inner(self, groups: list) -> ft.Control:
+        if not groups:
+            return ft.Container(
+                expand=True,
+                alignment=ft.Alignment.CENTER,
+                padding=ft.Padding.symmetric(horizontal=16),
+                content=ft.Column(
+                    alignment=ft.MainAxisAlignment.CENTER,
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    spacing=8,
+                    controls=[
+                        ft.Icon(ft.Icons.OFFLINE_PIN_OUTLINED, size=48, color=TEXT_DIM),
+                        ft.Text("Нет скачанных серий", size=15, weight=ft.FontWeight.W_600, color=TEXT),
+                        ft.Text(
+                            "Скачанные серии сохраняются в галерею и автоматически появляются здесь для просмотра без интернета",
+                            size=12,
+                            color=TEXT_DIM,
+                            text_align=ft.TextAlign.CENTER,
+                        ),
+                    ],
+                ),
+            )
+
+        hist_map = {h.get("group_key"): h for h in self.storage.get_history()}
+        cards = []
+        for grp in groups:
+            g_key = f"offline:{grp['group_title']}"
+            saved_h = hist_map.get(g_key)
+            prog_map = (saved_h or {}).get("episodes_progress") or {}
+            ep_rows = []
+            for f in grp["files"]:
+                ep_key = f"{int(f.get('season') or 0)}:{int(f.get('episode') or 0)}"
+                ep_prog = prog_map.get(ep_key) or {}
+                t_sec = int(ep_prog.get("time") or 0)
+                sub_parts = [format_bytes(f["size"])]
+                if f.get("quality"):
+                    sub_parts.append(f["quality"])
+                if t_sec > 5:
+                    sub_parts.append(f"остановлено на {format_time(t_sec)}")
+                ep_rows.append(
+                    ft.Container(
+                        bgcolor=BG_ELEV,
+                        border=ft.Border.all(1, GREEN if t_sec > 5 else BORDER),
+                        border_radius=8,
+                        padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+                        ink=True,
+                        on_click=lambda e, g=grp, fe=f: self.page.run_task(self._open_offline_player, g, fe),
+                        content=ft.Row(
+                            spacing=8,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[
+                                ft.Icon(ft.Icons.PLAY_CIRCLE_FILLED, size=22, color=ACCENT),
+                                ft.Column(
+                                    expand=True,
+                                    spacing=1,
+                                    controls=[
+                                        ft.Text(f["ep_label"], size=13, weight=ft.FontWeight.W_600, color=TEXT, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                                        ft.Text(" · ".join(sub_parts), size=11, color=TEXT_DIM, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                                    ],
+                                ),
+                                ft.IconButton(
+                                    icon=ft.Icons.DELETE_OUTLINE,
+                                    icon_color=RED,
+                                    icon_size=19,
+                                    tooltip="Удалить файл с устройства",
+                                    on_click=lambda e, fe=f: self._confirm_delete_offline(fe),
+                                ),
+                            ],
+                        ),
+                    )
+                )
+
+            cards.append(
+                ft.Container(
+                    bgcolor=BG_CARD,
+                    border=ft.Border.all(1, BORDER),
+                    border_radius=12,
+                    padding=ft.Padding.all(10),
+                    content=ft.Column(
+                        spacing=8,
+                        controls=[
+                            ft.Row(
+                                spacing=8,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                controls=[
+                                    ft.Icon(ft.Icons.FOLDER_OUTLINED, size=22, color=GREEN),
+                                    ft.Column(
+                                        expand=True,
+                                        spacing=1,
+                                        controls=[
+                                            ft.Text(grp["group_title"], size=14, weight=ft.FontWeight.W_700, color=TEXT, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
+                                            ft.Text(f"{grp['count']} сер. · {format_bytes(grp['total_size'])}", size=11, color=TEXT_DIM),
+                                        ],
+                                    ),
+                                    ft.Button(
+                                        "Смотреть",
+                                        icon=ft.Icons.PLAY_ARROW,
+                                        bgcolor=ACCENT,
+                                        color="#ffffff",
+                                        on_click=lambda e, g=grp: self.page.run_task(self._open_offline_player, g, None),
+                                    ),
+                                ],
+                            ),
+                            ft.Column(spacing=6, controls=ep_rows),
+                        ],
+                    ),
+                )
+            )
+        return ft.ListView(expand=True, spacing=10, controls=cards)
+
+    def _confirm_delete_offline(self, file_entry: dict):
+        def _do_delete(e):
+            self.page.pop_dialog()
+            path = file_entry.get("path") or ""
+            try:
+                if path and os.path.exists(path):
+                    os.remove(path)
+                    parent = Path(path).parent
+                    try:
+                        if parent.is_dir() and not any(parent.iterdir()):
+                            parent.rmdir()
+                    except OSError:
+                        pass
+                self._toast("Файл удалён")
+            except OSError as ex:
+                self._toast(f"Не удалось удалить: {ex}", "#7f1d1d")
+            self._rebuild_ui()
+
+        dlg = ft.AlertDialog(
+            modal=True,
+            bgcolor=BG_ELEV,
+            title=ft.Text("Удалить скачанный файл?", size=15, weight=ft.FontWeight.W_700, color=TEXT),
+            content=ft.Text(
+                f"{file_entry.get('ep_label', '')}\n{file_entry.get('filename', '')} ({format_bytes(file_entry.get('size', 0))})",
+                size=12,
+                color=TEXT_DIM,
+            ),
+            actions=[
+                ft.TextButton("Отмена", on_click=lambda e: self.page.pop_dialog()),
+                ft.Button("Удалить", bgcolor=RED, color="#ffffff", on_click=_do_delete),
+            ],
+        )
+        self.page.show_dialog(dlg)
+
+    async def _open_offline_player(self, group: dict, file_entry: dict = None, seek_override: int = None):
+        files = group.get("files") or []
+        if not files:
+            self._toast("Файлы не найдены", "#7f1d1d")
+            return
+        await self._cleanup_player(save_progress=True)
+        self.prev_tab = self.active_tab
+        self.in_detail = True
+        self.detail_loading = False
+        self.select_mode = False
+        self.selected_eps.clear()
+        self.show_all_translations = False
+        self.player_loading = False
+        self.player_error = ""
+        self.player_info_text = ""
+
+        by_season = {}
+        for f in files:
+            by_season.setdefault(int(f.get("season") or 0), []).append(f)
+        seasons = []
+        path_to_loc = {}
+        for s_idx, s_num in enumerate(sorted(by_season.keys())):
+            used = set()
+            s_eps = []
+            for idx, f in enumerate(by_season[s_num], start=1):
+                ep_n = int(f.get("episode") or 0)
+                if ep_n <= 0 or ep_n in used:
+                    ep_n = idx
+                    while ep_n in used:
+                        ep_n += 1
+                used.add(ep_n)
+                ep_obj = {
+                    "episode": ep_n,
+                    "url": f["path"],
+                    "label": f["ep_label"],
+                    "size": f["size"],
+                    "quality": f.get("quality") or "",
+                    "filename": f.get("filename") or "",
+                }
+                s_eps.append(ep_obj)
+                path_to_loc[os.path.normpath(f["path"])] = (s_idx, s_num, ep_obj)
+            seasons.append(
+                {
+                    "season": s_num,
+                    "title": f"Сезон {s_num}" if s_num > 0 else "Скачанные серии",
+                    "episodes": s_eps,
+                }
+            )
+
+        grp_title = group.get("group_title") or "Офлайн"
+        self.current_card = {
+            "group_key": f"offline:{grp_title}",
+            "kodik_id": f"offline:{grp_title}",
+            "title": grp_title,
+            "title_orig": f"Офлайн · {len(files)} файл. · {format_bytes(group.get('total_size', 0))}",
+            "poster": "",
+            "year": 0,
+            "is_serial": True,
+            "is_offline": True,
+            "translations_loaded": True,
+            "translations": [
+                {
+                    "kodik_id": f"offline:{grp_title}",
+                    "translation_id": 0,
+                    "translation_title": "Офлайн",
+                    "translation_type": "voice",
+                    "episodes_count": len(files),
+                    "is_serial": True,
+                    "seasons": seasons,
+                }
+            ],
+        }
+        self.current_tr_idx = 0
+        self.current_season_idx = 0
+        self.current_ep = None
+
+        target_loc = None
+        if file_entry and file_entry.get("path"):
+            target_loc = path_to_loc.get(os.path.normpath(file_entry["path"]))
+        if target_loc is None:
+            saved_h = self._find_history_for_card(self.current_card)
+            if saved_h and saved_h.get("offline_path"):
+                target_loc = path_to_loc.get(os.path.normpath(saved_h["offline_path"]))
+            if target_loc is None and saved_h:
+                for si, s in enumerate(seasons):
+                    if s["season"] == int(saved_h.get("season") or 0):
+                        ep_m = next((x for x in s["episodes"] if x["episode"] == int(saved_h.get("episode") or 1)), None)
+                        if ep_m:
+                            target_loc = (si, s["season"], ep_m)
+                            break
+        if target_loc is None:
+            target_loc = (0, seasons[0]["season"], seasons[0]["episodes"][0])
+
+        s_idx, s_num, ep_obj = target_loc
+        self.current_season_idx = s_idx
+        seek = int(seek_override) if seek_override is not None else self._saved_ep_time(self.current_card, s_num, ep_obj["episode"])
+        await self._play_episode(s_num, ep_obj["episode"], ep_obj["url"], seek)
+
+    async def _play_completed_download(self, file_path: str, fallback_title: str):
+        norm = os.path.normpath(file_path)
+        for grp in scan_offline_library(self.storage):
+            for f in grp["files"]:
+                if os.path.normpath(f["path"]) == norm:
+                    await self._open_offline_player(grp, f)
+                    return
+        if os.path.exists(file_path):
+            st = os.stat(file_path)
+            entry = {
+                "path": norm,
+                "filename": os.path.basename(norm),
+                "title": fallback_title,
+                "group_title": fallback_title,
+                "translation": "",
+                "quality": "",
+                "season": 0,
+                "episode": 1,
+                "ep_label": fallback_title,
+                "size": st.st_size,
+                "mtime": int(st.st_mtime),
+            }
+            grp = {
+                "group_title": fallback_title,
+                "count": 1,
+                "total_size": st.st_size,
+                "latest_mtime": int(st.st_mtime),
+                "files": [entry],
+            }
+            await self._open_offline_player(grp, entry)
+        else:
+            self._toast("Файл не найден на устройстве", "#7f1d1d")
 
     def _dl_task_actions(self, t: dict, ep_part: str) -> list:
         st = t["status"]
@@ -2620,7 +3094,7 @@ class TitleDownloaderApp:
                         icon=ft.Icons.PLAY_ARROW,
                         bgcolor=ACCENT,
                         color="#ffffff",
-                        on_click=lambda e, path=t["output_path"], name=t["title"] + ep_part: self._play_local_file_dialog(path, name),
+                        on_click=lambda e, path=t["output_path"], name=t["title"] + ep_part: self.page.run_task(self._play_completed_download, path, name),
                     )
                 )
             acts.append(ft.IconButton(icon=ft.Icons.CLOSE, icon_color=TEXT_DIM, tooltip="Убрать из списка", on_click=lambda e, tid=t["id"]: self._dl_action(tid, "remove")))
@@ -2796,47 +3270,6 @@ class TitleDownloaderApp:
             except Exception:
                 pass
 
-    def _play_local_file_dialog(self, file_path: str, title: str):
-        v = fv.Video(
-            playlist=[fv.VideoMedia(file_path)],
-            title=title,
-            fit=ft.BoxFit.CONTAIN,
-            fill_color="#000000",
-            wakelock=True,
-            autoplay=True,
-            filter_quality=ft.FilterQuality.MEDIUM,
-            controls=self._make_video_controls(),
-            expand=True,
-        )
-        w, h = self._dims()
-        dlg_w = min(720, int(w * 0.9))
-        dlg_h = min(int(dlg_w * 9 / 16), int(h * 0.6))
-
-        async def _close_local(e=None):
-            try:
-                await v.stop()
-            except Exception:
-                pass
-            self.page.pop_dialog()
-
-        dlg = ft.AlertDialog(
-            modal=True,
-            bgcolor=BG_ELEV,
-            title=ft.Text(title, size=14, weight=ft.FontWeight.W_600, color=TEXT, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-            content=ft.Container(
-                width=dlg_w,
-                height=dlg_h,
-                bgcolor="#000000",
-                border_radius=10,
-                clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
-                content=v,
-            ),
-            actions=[
-                ft.TextButton("Закрыть", on_click=lambda e: self.page.run_task(_close_local)),
-            ],
-        )
-        self.page.show_dialog(dlg)
-
     def _dl_action(self, task_id: str, action: str):
         fn = getattr(self.downloader, action, None)
         if fn:
@@ -2952,6 +3385,23 @@ class TitleDownloaderApp:
         )
 
     async def _resume_from_history(self, h: dict):
+        if h.get("is_offline") or (h.get("group_key") or "").startswith("offline:"):
+            off_path = h.get("offline_path") or ""
+            g_title = (h.get("title") or "").strip()
+            for grp in scan_offline_library(self.storage):
+                if off_path:
+                    for f in grp["files"]:
+                        if os.path.normpath(f["path"]) == os.path.normpath(off_path):
+                            await self._open_offline_player(grp, f, seek_override=int(h.get("time") or 0))
+                            return
+                if grp["group_title"] == g_title:
+                    await self._open_offline_player(grp, None, seek_override=int(h.get("time") or 0))
+                    return
+            if off_path and os.path.exists(off_path):
+                await self._play_completed_download(off_path, g_title or "Офлайн")
+                return
+            self._toast("Локальный файл больше не найден на устройстве", "#7f1d1d")
+            return
         card = {
             "group_key": h.get("group_key"),
             "kodik_id": h.get("kodik_id"),

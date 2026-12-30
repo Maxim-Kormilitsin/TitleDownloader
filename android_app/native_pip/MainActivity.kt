@@ -3,6 +3,7 @@ package com.titledownloader.titledownloader
 import android.app.PictureInPictureParams
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.media.MediaScannerConnection
 import android.os.Build
 import android.util.Rational
 import io.flutter.embedding.android.FlutterFragmentActivity
@@ -39,6 +40,19 @@ class MainActivity : FlutterFragmentActivity() {
                                 .build()
                             val entered = enterPictureInPictureMode(params)
                             result.success(entered)
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
+                    } else {
+                        result.success(false)
+                    }
+                }
+                "scan_media" -> {
+                    val path = call.argument<String>("path") ?: ""
+                    if (path.isNotEmpty()) {
+                        try {
+                            MediaScannerConnection.scanFile(this, arrayOf(path), null, null)
+                            result.success(true)
                         } catch (_: Exception) {
                             result.success(false)
                         }

@@ -29,3 +29,9 @@ class TitlePip(ft.Service):
             return bool(await self._invoke_method("is_in_pip"))
         except Exception:
             return False
+
+    async def scan_media(self, path: str) -> bool:
+        try:
+            return bool(await self._invoke_method("scan_media", {"path": str(path)}))
+        except Exception:
+            return False
