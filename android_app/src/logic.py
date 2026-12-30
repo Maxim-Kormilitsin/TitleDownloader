@@ -3,18 +3,209 @@ import base64
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
+import socket
+import ssl
 import struct
 import tempfile
 import threading
 import time
+import urllib.request
 import uuid
 from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import urlencode, urljoin, urlparse, urlunparse
 
 import httpx
+
+_ORIG_GETADDRINFO = socket.getaddrinfo
+_DNS_LOCK = threading.RLock()
+_DNS_CACHE = {}
+_DNS_SERVERS = ("1.1.1.1", "8.8.8.8", "77.88.8.8", "9.9.9.9")
+_DOH_ENDPOINTS = (
+    "https://1.1.1.1/dns-query?name={host}&type=A",
+    "https://8.8.8.8/resolve?name={host}&type=A",
+)
+
+
+def _is_ip_literal(host: str) -> bool:
+    for fam in (socket.AF_INET, socket.AF_INET6):
+        try:
+            socket.inet_pton(fam, host)
+            return True
+        except OSError:
+            pass
+    return False
+
+
+def _udp_dns_race_a(host: str, servers: tuple = _DNS_SERVERS, timeout: float = 1.4) -> list:
+    txid = random.randint(1, 65534)
+    labels = b"".join(bytes([len(p)]) + p.encode("ascii", errors="ignore") for p in host.strip(".").split(".") if p)
+    pkt = struct.pack(">HHHHHH", txid, 0x0100, 1, 0, 0, 0) + labels + b"\x00" + struct.pack(">HH", 1, 1)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        for srv in servers:
+            try:
+                sock.sendto(pkt, (srv, 53))
+            except OSError:
+                pass
+        deadline = time.monotonic() + timeout
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return []
+            sock.settimeout(rem)
+            data, _ = sock.recvfrom(2048)
+            if len(data) < 12 or struct.unpack(">H", data[:2])[0] != txid:
+                continue
+            qdcount, ancount = struct.unpack(">HH", data[4:8])
+            pos = 12
+            for _ in range(qdcount):
+                while pos < len(data):
+                    ln = data[pos]
+                    if ln == 0:
+                        pos += 1
+                        break
+                    if (ln & 0xC0) == 0xC0:
+                        pos += 2
+                        break
+                    pos += 1 + ln
+                pos += 4
+            ips = []
+            for _ in range(ancount):
+                if pos >= len(data):
+                    break
+                if (data[pos] & 0xC0) == 0xC0:
+                    pos += 2
+                else:
+                    while pos < len(data):
+                        ln = data[pos]
+                        if ln == 0:
+                            pos += 1
+                            break
+                        if (ln & 0xC0) == 0xC0:
+                            pos += 2
+                            break
+                        pos += 1 + ln
+                if pos + 10 > len(data):
+                    break
+                rtype, rclass, _ttl, rdlen = struct.unpack(">HHIH", data[pos : pos + 10])
+                pos += 10
+                if rtype == 1 and rclass == 1 and rdlen == 4 and pos + 4 <= len(data):
+                    ips.append(socket.inet_ntoa(data[pos : pos + 4]))
+                pos += rdlen
+            if ips:
+                return ips
+    except OSError:
+        return []
+    finally:
+        sock.close()
+
+
+def _doh_resolve_a(host: str, timeout: float = 2.5) -> list:
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ctx),
+    )
+    for tpl in _DOH_ENDPOINTS:
+        try:
+            req = urllib.request.Request(
+                tpl.format(host=host),
+                headers={"Accept": "application/dns-json", "User-Agent": "TitleDownloader/1.0"},
+            )
+            with opener.open(req, timeout=timeout) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    ips = [
+                        str(a["data"])
+                        for a in (data.get("Answer") or [])
+                        if a.get("type") == 1 and a.get("data") and _is_ip_literal(str(a["data"]))
+                    ]
+                    if ips:
+                        return ips
+        except Exception:
+            continue
+    return []
+
+
+def _fallback_resolve_ipv4(host: str) -> list:
+    ips = _udp_dns_race_a(host, _DNS_SERVERS, timeout=1.4)
+    if ips:
+        return ips
+    return _doh_resolve_a(host, timeout=2.5)
+
+
+def _evict_dns_host(host: str):
+    if not host:
+        return
+    with _DNS_LOCK:
+        _DNS_CACHE.pop(host.strip().lower(), None)
+
+
+def _resilient_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    if not host:
+        return _ORIG_GETADDRINFO(host, port, family, type, proto, flags)
+    h_raw = host.decode("ascii", errors="ignore") if isinstance(host, (bytes, bytearray)) else str(host)
+    h = h_raw.strip().lower()
+    if not h or h in ("localhost", "127.0.0.1", "::1") or _is_ip_literal(h):
+        return _ORIG_GETADDRINFO(host, port, family, type, proto, flags)
+    if family == socket.AF_INET6:
+        return _ORIG_GETADDRINFO(host, port, family, type, proto, flags)
+
+    try:
+        port_num = int(port) if port is not None else 0
+    except (TypeError, ValueError):
+        return _ORIG_GETADDRINFO(host, port, family, type, proto, flags)
+
+    socktype = type or socket.SOCK_STREAM
+    sockproto = proto or (socket.IPPROTO_TCP if socktype == socket.SOCK_STREAM else socket.IPPROTO_UDP)
+
+    now = time.monotonic()
+    with _DNS_LOCK:
+        cached = _DNS_CACHE.get(h)
+        if cached and now - cached[0] < 600.0:
+            return [(socket.AF_INET, socktype, sockproto, "", (ip, port_num)) for ip in cached[1]]
+
+    prefer_direct_dns = bool(os.environ.get("ANDROID_ROOT") or os.environ.get("ANDROID_DATA") or os.path.exists("/system/build.prop"))
+
+    if prefer_direct_dns:
+        ips = _fallback_resolve_ipv4(h)
+        if ips:
+            with _DNS_LOCK:
+                _DNS_CACHE[h] = (time.monotonic(), ips)
+            return [(socket.AF_INET, socktype, sockproto, "", (ip, port_num)) for ip in ips]
+
+    try:
+        res = _ORIG_GETADDRINFO(h, port, socket.AF_INET, type, proto, flags)
+        ips = []
+        for item in res:
+            ip = item[4][0]
+            if ip not in ips:
+                ips.append(ip)
+        if ips:
+            with _DNS_LOCK:
+                _DNS_CACHE[h] = (time.monotonic(), ips)
+            return res
+    except OSError:
+        pass
+
+    if not prefer_direct_dns:
+        ips = _fallback_resolve_ipv4(h)
+        if ips:
+            with _DNS_LOCK:
+                _DNS_CACHE[h] = (time.monotonic(), ips)
+            return [(socket.AF_INET, socktype, sockproto, "", (ip, port_num)) for ip in ips]
+
+    return _ORIG_GETADDRINFO(host, port, family, type, proto, flags)
+
+
+socket.getaddrinfo = _resilient_getaddrinfo
 
 MIRROR_DOMAINS = [
     "kodikplayer.com",
@@ -694,7 +885,7 @@ class TitleClient:
             text = text.replace(token, "***")
         return re.sub(r"token=[0-9a-fA-F]+", "token=***", text)
 
-    def create_http_client(self, timeout_sec: float = 25.0) -> httpx.AsyncClient:
+    def create_http_client(self, timeout_sec: float = 14.0) -> httpx.AsyncClient:
         settings = self.storage.get_settings()
         mode = settings.get("network_mode", "direct")
         proxy_url = (settings.get("proxy_url") or "").strip()
@@ -703,7 +894,7 @@ class TitleClient:
             "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
         }
         limits = httpx.Limits(max_connections=48, max_keepalive_connections=20, keepalive_expiry=90.0)
-        timeout = httpx.Timeout(timeout_sec, connect=10.0)
+        timeout = httpx.Timeout(timeout_sec, connect=6.0)
         kwargs = {
             "verify": False,
             "headers": headers,
@@ -772,11 +963,12 @@ class TitleClient:
 
         if full_url:
             try:
-                resp = await client.post(full_url, timeout=15.0)
+                resp = await client.post(full_url, timeout=10.0)
                 if resp.status_code == 200:
                     return resp.json()
                 last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
             except Exception as e:
+                _evict_dns_host(urlparse(full_url).netloc)
                 last_err = str(e)
             raise ApiError(f"Ошибка загрузки следующей страницы: {self._scrub_secret(last_err, token)}")
 
@@ -786,7 +978,7 @@ class TitleClient:
                 q["token"] = token
                 url = f"{host}{path}?{urlencode(q)}"
                 try:
-                    resp = await client.post(url, timeout=15.0)
+                    resp = await client.post(url, timeout=9.0)
                     if resp.status_code == 200:
                         data = resp.json()
                         if isinstance(data, dict) and data.get("error"):
@@ -803,7 +995,10 @@ class TitleClient:
                         break
                     last_err = f"HTTP {resp.status_code}"
                 except Exception as e:
+                    _evict_dns_host(urlparse(host).netloc)
                     last_err = str(e)
+            if attempt == 0:
+                await asyncio.sleep(0.35)
         raise ApiError(f"Не удалось связаться с сервером каталога ({self._scrub_secret(last_err, token)})")
 
     async def search(

@@ -443,17 +443,23 @@ class TitleDownloaderApp:
 
     async def _initial_load(self):
         t0 = time.monotonic()
+        cat_task = asyncio.create_task(self._load_catalog(reset=True))
         try:
-            await asyncio.gather(
-                self.client.warmup(),
-                self._load_catalog(reset=True),
-                return_exceptions=True,
-            )
-        finally:
-            elapsed = time.monotonic() - t0
-            if elapsed < 0.7:
-                await asyncio.sleep(0.7 - elapsed)
-            self._hide_splash()
+            await asyncio.wait_for(asyncio.shield(cat_task), timeout=2.2)
+        except Exception:
+            pass
+        elapsed = time.monotonic() - t0
+        if elapsed < 0.65:
+            await asyncio.sleep(0.65 - elapsed)
+        self._hide_splash()
+        try:
+            await cat_task
+        except Exception:
+            pass
+        try:
+            await self.client.warmup()
+        except Exception:
+            pass
 
     def _hide_splash(self):
         if not self.splash_visible:
@@ -2132,41 +2138,21 @@ class TitleDownloaderApp:
                 self._rebuild_ui()
 
     def _make_video_controls(self):
-        normal_ctrl = fv.MaterialVideoControls(
+        return fv.MaterialVideoControls(
             seek_on_double_tap=True,
             speed_up_on_long_press=True,
             volume_gesture=True,
             brightness_gesture=True,
-            padding=ft.Padding.only(left=14, right=14, top=6, bottom=14),
-            bottom_button_bar_margin=ft.Padding.only(left=14, right=14, bottom=14),
-            seek_bar_margin=ft.Padding.only(left=16, right=16, bottom=14),
-            seek_bar_alignment=ft.Alignment.CENTER,
-            seek_bar_height=4.0,
-            seek_bar_thumb_size=15.0,
-            seek_bar_container_height=42.0,
+            padding=None,
+            bottom_button_bar_margin=ft.Padding.only(left=18, right=12, bottom=14),
+            seek_bar_margin=ft.Padding.only(left=18, right=18, bottom=14),
+            seek_bar_alignment=ft.Alignment.BOTTOM_CENTER,
+            seek_bar_height=3.5,
+            seek_bar_thumb_size=14.0,
+            seek_bar_container_height=36.0,
             seek_bar_position_color=ACCENT,
             seek_bar_thumb_color="#818cf8",
         )
-        full_ctrl = fv.MaterialVideoControls(
-            seek_on_double_tap=True,
-            speed_up_on_long_press=True,
-            volume_gesture=True,
-            brightness_gesture=True,
-            padding=ft.Padding.only(left=34, right=34, top=16, bottom=34),
-            bottom_button_bar_margin=ft.Padding.only(left=28, right=28, bottom=30),
-            seek_bar_margin=ft.Padding.only(left=28, right=28, bottom=28),
-            seek_bar_alignment=ft.Alignment.CENTER,
-            seek_bar_height=4.5,
-            seek_bar_thumb_size=16.5,
-            seek_bar_container_height=46.0,
-            seek_bar_position_color=ACCENT,
-            seek_bar_thumb_color="#818cf8",
-        )
-        return {
-            fv.VideoControlsMode.NORMAL: normal_ctrl,
-            fv.VideoControlsMode.FULLSCREEN: full_ctrl,
-            fv.VideoControlsMode.DEFAULT: normal_ctrl,
-        }
 
     def _mount_video_widget(self, media_url: str, seq_id: int):
         settings = self.storage.get_settings()
@@ -2356,13 +2342,6 @@ class TitleDownloaderApp:
                 pbox.height = refs.get("normal_player_h", 220)
                 pbox.border_radius = 12
                 pbox.border = ft.Border.all(1, BORDER)
-        if self.video_control is not None:
-            no_ctrl = {
-                fv.VideoControlsMode.NORMAL: None,
-                fv.VideoControlsMode.FULLSCREEN: None,
-                fv.VideoControlsMode.DEFAULT: None,
-            }
-            self.video_control.controls = no_ctrl if active else self._make_video_controls()
         try:
             self.page.update()
         except Exception:
