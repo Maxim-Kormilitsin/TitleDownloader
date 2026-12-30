@@ -10,3 +10,6 @@ dist/
 *.log
 token.local
 app/_embedded_token.py
+android_app/.venv/
+android_app/build/
+android_app/src/_embedded_token.py
