@@ -9,6 +9,8 @@ ANDROID_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = ANDROID_ROOT.parent
 EMBEDDED_FILE = ANDROID_ROOT / "src" / "_embedded_token.py"
 TOKEN_FILE = REPO_ROOT / "token.local"
+NATIVE_PIP_DIR = ANDROID_ROOT / "native_pip"
+FLUTTER_DIR = ANDROID_ROOT / "build" / "flutter"
 
 
 def read_token() -> str:
@@ -38,6 +40,86 @@ def write_embedded_token(token: str):
     EMBEDDED_FILE.write_text(content, encoding="utf-8")
 
 
+def patch_native_pip() -> bool:
+    if not FLUTTER_DIR.is_dir():
+        return False
+    changed = False
+
+    manifest = FLUTTER_DIR / "android" / "app" / "src" / "main" / "AndroidManifest.xml"
+    if manifest.is_file():
+        txt = manifest.read_text(encoding="utf-8")
+        if 'android:supportsPictureInPicture="true"' not in txt:
+            target = 'android:name=".MainActivity"'
+            if target in txt:
+                txt = txt.replace(
+                    target,
+                    target + '\n            android:supportsPictureInPicture="true"',
+                    1,
+                )
+                manifest.write_text(txt, encoding="utf-8")
+                changed = True
+
+    kt_src = NATIVE_PIP_DIR / "MainActivity.kt"
+    kt_dst = (
+        FLUTTER_DIR
+        / "android"
+        / "app"
+        / "src"
+        / "main"
+        / "kotlin"
+        / "com"
+        / "titledownloader"
+        / "titledownloader"
+        / "MainActivity.kt"
+    )
+    if kt_src.is_file() and kt_dst.parent.is_dir():
+        src_txt = kt_src.read_text(encoding="utf-8")
+        if not kt_dst.is_file() or kt_dst.read_text(encoding="utf-8") != src_txt:
+            kt_dst.write_text(src_txt, encoding="utf-8")
+            changed = True
+
+    dart_src = NATIVE_PIP_DIR / "pip_extension.dart"
+    dart_dst = FLUTTER_DIR / "lib" / "pip_extension.dart"
+    if dart_src.is_file() and dart_dst.parent.is_dir():
+        src_txt = dart_src.read_text(encoding="utf-8")
+        if not dart_dst.is_file() or dart_dst.read_text(encoding="utf-8") != src_txt:
+            dart_dst.write_text(src_txt, encoding="utf-8")
+            changed = True
+
+    main_dart = FLUTTER_DIR / "lib" / "main.dart"
+    if main_dart.is_file():
+        txt = main_dart.read_text(encoding="utf-8")
+        updated = txt
+        if "import 'pip_extension.dart';" not in updated:
+            updated = updated.replace(
+                "import 'flet_generated.dart';",
+                "import 'flet_generated.dart';\nimport 'pip_extension.dart';",
+                1,
+            )
+        if "PipExtension()" not in updated:
+            updated = updated.replace(
+                "for (var ext in extensions) {",
+                "if (!extensions.any((e) => e is PipExtension)) {\n    extensions.add(PipExtension());\n  }\n  for (var ext in extensions) {",
+                1,
+            )
+        if updated != txt:
+            main_dart.write_text(updated, encoding="utf-8")
+            changed = True
+
+    return changed
+
+
+def find_flutter_bat() -> str:
+    found = shutil.which("flutter")
+    if found:
+        return found
+    base = Path.home() / "flutter"
+    if base.is_dir():
+        for cand in sorted(base.glob("*/bin/flutter.bat"), reverse=True):
+            return str(cand)
+    return "flutter"
+
+
 def main():
     token = read_token()
     write_embedded_token(token)
@@ -50,12 +132,40 @@ def main():
     if sdk_dir.is_dir() and not env.get("ANDROID_HOME"):
         env["ANDROID_HOME"] = str(sdk_dir)
         env["ANDROID_SDK_ROOT"] = str(sdk_dir)
+
+    patch_native_pip()
+
     args = [str(flet_exe), "build", "apk", "--yes", "--no-rich-output", *sys.argv[1:]]
     print("Running:", " ".join(args))
     try:
         res = subprocess.run(args, cwd=str(ANDROID_ROOT), env=env)
         if res.returncode != 0:
             raise SystemExit(res.returncode)
+
+        if patch_native_pip():
+            print("Rebuilding APK with native Android PiP patch...")
+            fl = find_flutter_bat()
+            r2 = subprocess.run(
+                [
+                    fl,
+                    "build",
+                    "apk",
+                    "--target-platform",
+                    "android-arm64,android-x64,android-arm",
+                    "--build-name",
+                    "1.0.0",
+                    "--no-version-check",
+                    "--suppress-analytics",
+                ],
+                cwd=str(FLUTTER_DIR),
+                env=env,
+            )
+            if r2.returncode != 0:
+                raise SystemExit(r2.returncode)
+            built_apk = FLUTTER_DIR / "build" / "app" / "outputs" / "flutter-apk" / "app-release.apk"
+            out_apk = ANDROID_ROOT / "build" / "apk" / "titledownloader.apk"
+            out_apk.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(built_apk, out_apk)
     finally:
         if EMBEDDED_FILE.exists():
             EMBEDDED_FILE.unlink()

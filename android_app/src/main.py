@@ -21,7 +21,9 @@ try:
         format_eta,
         format_time,
         get_default_downloads_dir,
+        is_android_env,
     )
+    from pip_service import TitlePip
 except ImportError:
     from src.logic import (
         DEFAULT_TOKEN,
@@ -36,7 +38,9 @@ except ImportError:
         format_eta,
         format_time,
         get_default_downloads_dir,
+        is_android_env,
     )
+    from src.pip_service import TitlePip
 
 BG = "#0b0e17"
 BG_ELEV = "#131826"
@@ -179,14 +183,22 @@ class TitleDownloaderApp:
         self.selected_eps = set()
         self.show_all_translations = False
         self.player_loading = False
+        self.detail_loading = False
         self.player_error = ""
         self.player_info_text = ""
         self.last_pos_sec = 0
         self.last_dur_sec = 0
+        self.video_started_at = 0.0
+        self.in_fullscreen = False
+        self.in_pip = False
+        self._suppress_resize_until = 0.0
         self.last_history_save_ts = 0.0
         self.video_control = None
         self.play_seq = 0
         self.detail_load_seq = 0
+        self._detail_refs = {}
+        self._sidebar_ref = None
+        self.pip_service = TitlePip(on_change=self._on_pip_changed)
 
         self.range_from_val = "1"
         self.range_to_val = ""
@@ -198,6 +210,9 @@ class TitleDownloaderApp:
         self._dl_poll_task = None
         self._search_field = None
         self._dl_list_holder = None
+        self._dl_listview = None
+        self._dl_card_refs = {}
+        self._dl_rendered_ids = []
         self._dl_badge_texts = []
         self._ui_gen = 0
         self._pending_posters = []
@@ -414,6 +429,10 @@ class TitleDownloaderApp:
         self.page.on_resize = self._on_resize
         self.page.on_app_lifecycle_state_change = self._on_lifecycle
         self.page.on_close = self._on_page_close
+        try:
+            self.page.services.append(self.pip_service)
+        except Exception:
+            pass
         is_land, _, w, h = self._layout_mode()
         self.filters_open = is_land and w >= 960 and h >= 540
         self.page.add(self._stack)
@@ -455,9 +474,22 @@ class TitleDownloaderApp:
 
     def _on_lifecycle(self, e):
         st = getattr(e, "state", None) or getattr(e, "data", None)
-        if st in (ft.AppLifecycleState.PAUSE, ft.AppLifecycleState.INACTIVE, ft.AppLifecycleState.DETACH, "pause", "inactive", "detach"):
+        if st in (ft.AppLifecycleState.PAUSE, ft.AppLifecycleState.HIDE, ft.AppLifecycleState.INACTIVE, ft.AppLifecycleState.DETACH, "pause", "hide", "inactive", "detach"):
             if self.current_card and self.current_ep:
                 self._save_current_history()
+            if st in (ft.AppLifecycleState.PAUSE, ft.AppLifecycleState.HIDE, "pause", "hide") and self.video_control is not None and not self.in_pip:
+                self.page.run_task(self._maybe_pause_on_background)
+
+    async def _maybe_pause_on_background(self):
+        await asyncio.sleep(0.25)
+        if self.in_pip or self.video_control is None:
+            return
+        if await self.pip_service.is_in_pip():
+            return
+        try:
+            await self.video_control.pause()
+        except Exception:
+            pass
 
     async def _on_page_close(self, e=None):
         self.alive = False
@@ -466,12 +498,17 @@ class TitleDownloaderApp:
         await self.client.close()
 
     def _on_resize(self, e):
+        if self.in_fullscreen or self.in_pip or time.monotonic() < self._suppress_resize_until:
+            return
         is_land, bucket, w, h = self._layout_mode()
         cur_bucket = (is_land, bucket, int(w // 80), int(h // 80))
         if cur_bucket != self._last_layout_bucket:
             prev_land = self._last_layout_bucket[0] if self._last_layout_bucket else is_land
             if prev_land and not is_land:
                 self.filters_open = False
+            if self.in_detail and self.video_control is not None and self.last_pos_sec > 2:
+                self.pending_seek_sec = self.last_pos_sec
+                self.video_started_at = time.monotonic()
             self._last_layout_bucket = cur_bucket
             self._rebuild_ui()
 
@@ -481,8 +518,7 @@ class TitleDownloaderApp:
                 active = self.downloader.active_count()
                 self._update_dl_badges(active)
                 if self.active_tab == "downloads" and not self.in_detail and self._dl_list_holder is not None:
-                    self._dl_list_holder.content = self._build_downloads_list_inner()
-                    self.page.update()
+                    self._sync_downloads_ui()
                 await asyncio.sleep(1.0 if (active > 0 or self.active_tab == "downloads") else 4.0)
             except asyncio.CancelledError:
                 break
@@ -535,6 +571,11 @@ class TitleDownloaderApp:
         self._dl_badge_texts.clear()
         self._pending_posters = []
         self._dl_list_holder = None
+        self._dl_listview = None
+        self._dl_card_refs = {}
+        self._dl_rendered_ids = []
+        self._detail_refs = {}
+        self._sidebar_ref = None
 
         if self.in_detail and self.current_card:
             main_body = self._build_detail_view(is_land, bucket, w, h)
@@ -552,6 +593,7 @@ class TitleDownloaderApp:
         if is_land:
             self.page.navigation_bar = None
             sidebar = self._build_sidebar(bucket)
+            self._sidebar_ref = sidebar
             shell = ft.Row(
                 expand=True,
                 spacing=0,
@@ -1251,7 +1293,6 @@ class TitleDownloaderApp:
         self.player_info_text = ""
         self.detail_load_seq += 1
         my_seq = self.detail_load_seq
-        self._rebuild_ui()
 
         saved_hist = self._find_history_for_card(self.current_card)
         pref_kodik_id = (resume_opts or {}).get("kodik_id") or (saved_hist or {}).get("kodik_id") or ""
@@ -1262,7 +1303,10 @@ class TitleDownloaderApp:
             if self.current_card.get("is_serial")
             else True
         )
-        if needs_load and self.current_card.get("type") != "direct":
+        self.detail_loading = bool(needs_load and self.current_card.get("type") != "direct")
+        self._rebuild_ui()
+
+        if self.detail_loading:
             try:
                 res = await self.client.get_all_translations(
                     shikimori_id=self.current_card.get("shikimori_id", ""),
@@ -1282,6 +1326,9 @@ class TitleDownloaderApp:
                     self.current_card = merged
             except Exception as e:
                 self._toast(f"Не удалось загрузить все озвучки: {e}", "#7f1d1d")
+            finally:
+                if my_seq == self.detail_load_seq:
+                    self.detail_loading = False
 
         if my_seq != self.detail_load_seq or not self.in_detail:
             return
@@ -1305,9 +1352,12 @@ class TitleDownloaderApp:
                             break
                 cur_s = self._current_season()
                 if cur_s and cur_s["episodes"]:
-                    self.range_from_val = str(cur_s["episodes"][0]["episode"])
-                    self.range_to_val = str(cur_s["episodes"][-1]["episode"])
-                    self.client.prefetch_video(cur_s["episodes"][0]["url"])
+                    eps = cur_s["episodes"]
+                    self.range_from_val = str(eps[0]["episode"])
+                    self.range_to_val = str(eps[-1]["episode"])
+                    target_ep_num = (resume_opts or {}).get("episode") or (saved_hist or {}).get("episode") or eps[0]["episode"]
+                    pref_ep = next((x for x in eps if x["episode"] == int(target_ep_num)), eps[0])
+                    self.client.prefetch_video(pref_ep["url"])
             elif tr.get("link"):
                 self.client.prefetch_video(tr["link"])
 
@@ -1370,6 +1420,36 @@ class TitleDownloaderApp:
             ],
         )
 
+        if self.detail_loading:
+            loading_box = ft.Container(
+                expand=True,
+                alignment=ft.Alignment.CENTER,
+                content=ft.Column(
+                    alignment=ft.MainAxisAlignment.CENTER,
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    spacing=12,
+                    controls=[
+                        ft.Container(
+                            width=150,
+                            height=150,
+                            border_radius=20,
+                            border=ft.Border.all(1, BORDER),
+                            bgcolor=BG_ELEV,
+                            alignment=ft.Alignment.CENTER,
+                            content=ft.Image(src="rem_card.gif", width=136, height=136, fit=ft.BoxFit.CONTAIN, gapless_playback=True),
+                        ),
+                        ft.Text(card.get("title") or "Тайтл", size=16, weight=ft.FontWeight.W_700, color=TEXT, text_align=ft.TextAlign.CENTER, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
+                        ft.Text("Загрузка озвучек и списка серий...", size=12, color=TEXT_DIM),
+                        ft.Container(width=150, content=ft.ProgressBar(color=ACCENT, bgcolor=BG_CARD, border_radius=4)),
+                    ],
+                ),
+            )
+            return ft.Container(
+                expand=True,
+                padding=ft.Padding.all(pad),
+                content=ft.Column(expand=True, spacing=8, controls=[header, loading_box]),
+            )
+
         sidebar_w = 216 if (is_land and bucket == "wide") else (174 if (is_land and bucket == "medium") else (68 if is_land else 0))
         content_w = max(300.0, w - sidebar_w - pad * 2)
         if is_land:
@@ -1414,7 +1494,22 @@ class TitleDownloaderApp:
                 vertical_alignment=ft.CrossAxisAlignment.STRETCH,
                 controls=[left_col, right_col],
             )
+            outer_col = ft.Column(expand=True, spacing=8, controls=[header, body])
+            detail_pad = ft.Container(expand=True, padding=ft.Padding.all(pad), content=outer_col)
+            self._detail_refs = {
+                "is_land": True,
+                "pad": pad,
+                "normal_player_h": player_h,
+                "detail_pad": detail_pad,
+                "outer_col": outer_col,
+                "header": header,
+                "player_box": player_box,
+                "scroll_col": left_col,
+                "hide_in_pip": [header, controls_bar, meta_block, right_col],
+            }
+            return detail_pad
         else:
+            bottom_spacer = ft.Container(height=16)
             body = ft.Column(
                 expand=True,
                 scroll=ft.ScrollMode.AUTO,
@@ -1425,15 +1520,23 @@ class TitleDownloaderApp:
                     tr_section,
                     ep_section,
                     meta_block,
-                    ft.Container(height=16),
+                    bottom_spacer,
                 ],
             )
-
-        return ft.Container(
-            expand=True,
-            padding=ft.Padding.all(pad),
-            content=ft.Column(expand=True, spacing=8, controls=[header, body]),
-        )
+            outer_col = ft.Column(expand=True, spacing=8, controls=[header, body])
+            detail_pad = ft.Container(expand=True, padding=ft.Padding.all(pad), content=outer_col)
+            self._detail_refs = {
+                "is_land": False,
+                "pad": pad,
+                "normal_player_h": player_h,
+                "detail_pad": detail_pad,
+                "outer_col": outer_col,
+                "header": header,
+                "player_box": player_box,
+                "scroll_col": body,
+                "hide_in_pip": [header, controls_bar, tr_section, ep_section, meta_block, bottom_spacer],
+            }
+            return detail_pad
 
     def _build_player_box(self, card: dict, tr: dict, season: dict, player_h: int) -> ft.Container:
         if self.video_control is not None and not self.player_loading:
@@ -1485,6 +1588,8 @@ class TitleDownloaderApp:
                     btn_lbl = f"Продолжить (E{saved_hist['episode']} · {format_time(t_sec)})"
                 else:
                     btn_lbl = f"Смотреть (E{saved_hist['episode']})"
+            elif season and season.get("episodes"):
+                btn_lbl = f"Смотреть (E{season['episodes'][0]['episode']})"
             poster_bg = self.poster_cache.get_cached(_card_key(card)) or card.get("poster") or ""
             bg_layers = []
             if poster_bg:
@@ -1573,6 +1678,15 @@ class TitleDownloaderApp:
                     ink=True,
                     on_click=self._cycle_speed,
                     content=ft.Text(f"{self.current_speed:g}x", size=11, weight=ft.FontWeight.W_600, color=TEXT),
+                )
+            )
+            items.append(
+                ft.IconButton(
+                    icon=ft.Icons.PICTURE_IN_PICTURE_ALT,
+                    icon_color=TEXT,
+                    bgcolor=BG_CARD,
+                    tooltip="Картинка в картинке",
+                    on_click=lambda e: self.page.run_task(self._enter_pip),
                 )
             )
             items.append(
@@ -2017,6 +2131,43 @@ class TitleDownloaderApp:
                 self.player_loading = False
                 self._rebuild_ui()
 
+    def _make_video_controls(self):
+        normal_ctrl = fv.MaterialVideoControls(
+            seek_on_double_tap=True,
+            speed_up_on_long_press=True,
+            volume_gesture=True,
+            brightness_gesture=True,
+            padding=ft.Padding.only(left=14, right=14, top=6, bottom=14),
+            bottom_button_bar_margin=ft.Padding.only(left=14, right=14, bottom=14),
+            seek_bar_margin=ft.Padding.only(left=16, right=16, bottom=14),
+            seek_bar_alignment=ft.Alignment.CENTER,
+            seek_bar_height=4.0,
+            seek_bar_thumb_size=15.0,
+            seek_bar_container_height=42.0,
+            seek_bar_position_color=ACCENT,
+            seek_bar_thumb_color="#818cf8",
+        )
+        full_ctrl = fv.MaterialVideoControls(
+            seek_on_double_tap=True,
+            speed_up_on_long_press=True,
+            volume_gesture=True,
+            brightness_gesture=True,
+            padding=ft.Padding.only(left=34, right=34, top=16, bottom=34),
+            bottom_button_bar_margin=ft.Padding.only(left=28, right=28, bottom=30),
+            seek_bar_margin=ft.Padding.only(left=28, right=28, bottom=28),
+            seek_bar_alignment=ft.Alignment.CENTER,
+            seek_bar_height=4.5,
+            seek_bar_thumb_size=16.5,
+            seek_bar_container_height=46.0,
+            seek_bar_position_color=ACCENT,
+            seek_bar_thumb_color="#818cf8",
+        )
+        return {
+            fv.VideoControlsMode.NORMAL: normal_ctrl,
+            fv.VideoControlsMode.FULLSCREEN: full_ctrl,
+            fv.VideoControlsMode.DEFAULT: normal_ctrl,
+        }
+
     def _mount_video_widget(self, media_url: str, seq_id: int):
         settings = self.storage.get_settings()
         mpv_props = {}
@@ -2026,16 +2177,10 @@ class TitleDownloaderApp:
             enable_hardware_acceleration=True,
             mpv_properties=mpv_props or None,
         )
-        controls_cfg = fv.MaterialVideoControls(
-            seek_on_double_tap=True,
-            speed_up_on_long_press=True,
-            volume_gesture=True,
-            brightness_gesture=True,
-            seek_bar_position_color=ACCENT,
-            seek_bar_thumb_color="#818cf8",
-        )
         is_local = os.path.exists(media_url)
         headers = None if is_local else {"User-Agent": USER_AGENT}
+        self.video_started_at = time.monotonic()
+        self.in_fullscreen = False
         self.video_control = fv.Video(
             playlist=[fv.VideoMedia(media_url, http_headers=headers)],
             title="TitleDownloader",
@@ -2045,16 +2190,42 @@ class TitleDownloaderApp:
             autoplay=True,
             playback_rate=self.current_speed,
             filter_quality=ft.FilterQuality.MEDIUM,
-            pause_upon_entering_background_mode=True,
+            pause_upon_entering_background_mode=False,
             configuration=cfg,
-            controls=controls_cfg,
+            controls=self._make_video_controls(),
             expand=True,
             on_load=lambda e, s=seq_id: self.page.run_task(self._on_video_loaded, s),
+            on_enter_fullscreen=lambda e, s=seq_id: self._on_enter_fullscreen(s),
+            on_exit_fullscreen=lambda e, s=seq_id: self._on_exit_fullscreen(s),
             on_position_change=lambda e, s=seq_id: self._on_video_pos(e, s),
             on_duration_change=lambda e, s=seq_id: self._on_video_dur(e, s),
-            on_complete=lambda e, s=seq_id: self.page.run_task(self._on_video_complete, s),
+            on_complete=lambda e, s=seq_id: self.page.run_task(self._on_video_complete, e, s),
             on_error=lambda e, s=seq_id: self._on_video_error(e, s),
         )
+
+    def _on_enter_fullscreen(self, seq_id: int):
+        if seq_id != self.play_seq:
+            return
+        self.in_fullscreen = True
+
+    def _on_exit_fullscreen(self, seq_id: int):
+        if seq_id != self.play_seq:
+            return
+        self.in_fullscreen = False
+        self._suppress_resize_until = time.monotonic() + 0.9
+        self.page.run_task(self._post_fullscreen_check, seq_id)
+
+    async def _post_fullscreen_check(self, seq_id: int):
+        await asyncio.sleep(0.95)
+        if seq_id != self.play_seq or self.in_fullscreen or self.in_pip or not self.alive:
+            return
+        is_land, bucket, w, h = self._layout_mode()
+        prev_orient = self._last_layout_bucket[:2] if self._last_layout_bucket else (is_land, bucket)
+        if (is_land, bucket) != prev_orient:
+            if self.video_control is not None and self.last_pos_sec > 2:
+                self.pending_seek_sec = self.last_pos_sec
+                self.video_started_at = time.monotonic()
+            self._rebuild_ui()
 
     async def _on_video_loaded(self, seq_id: int):
         if seq_id != self.play_seq or self.video_control is None:
@@ -2093,8 +2264,12 @@ class TitleDownloaderApp:
         elif isinstance(dur_data, (int, float)):
             self.last_dur_sec = int(dur_data / 1000) if dur_data > 100000 else int(dur_data)
 
-    async def _on_video_complete(self, seq_id: int):
-        if seq_id != self.play_seq:
+    async def _on_video_complete(self, e, seq_id: int):
+        if seq_id != self.play_seq or e.data is not True:
+            return
+        if self.last_dur_sec < 15 or self.last_pos_sec < max(10, self.last_dur_sec - 25):
+            return
+        if (time.monotonic() - self.video_started_at) < 5.0:
             return
         self._save_current_history(force_time=self.last_dur_sec or self.last_pos_sec)
         if self.storage.get_settings().get("auto_next_episode", True):
@@ -2129,12 +2304,105 @@ class TitleDownloaderApp:
         self.current_speed = SPEED_OPTIONS[(idx + 1) % len(SPEED_OPTIONS)]
         if self.video_control is not None:
             self.video_control.playback_rate = self.current_speed
-        self._rebuild_ui()
+            try:
+                self.video_control.update()
+            except Exception:
+                pass
+        if isinstance(e.control, ft.Container) and isinstance(e.control.content, ft.Text):
+            e.control.content.value = f"{self.current_speed:g}x"
+            try:
+                e.control.update()
+            except Exception:
+                pass
 
     def _enter_fullscreen(self, e):
         if self.video_control is not None:
+            self.in_fullscreen = True
             self.video_control.fullscreen = True
+            try:
+                self.video_control.update()
+            except Exception:
+                self.page.update()
+
+    def _apply_pip_visual(self, active: bool):
+        refs = self._detail_refs
+        if not refs:
+            return
+        if self._sidebar_ref is not None:
+            self._sidebar_ref.visible = not active
+        if self.page.navigation_bar is not None:
+            self.page.navigation_bar.visible = not active
+        for ctl in refs.get("hide_in_pip") or []:
+            ctl.visible = not active
+        detail_pad = refs.get("detail_pad")
+        if detail_pad is not None:
+            detail_pad.padding = 0 if active else ft.Padding.all(refs.get("pad", 10))
+        outer_col = refs.get("outer_col")
+        if outer_col is not None:
+            outer_col.spacing = 0 if active else 8
+        scroll_col = refs.get("scroll_col")
+        if scroll_col is not None:
+            scroll_col.scroll = None if active else ft.ScrollMode.AUTO
+            scroll_col.spacing = 0 if active else (10 if refs.get("is_land") else 12)
+        pbox = refs.get("player_box")
+        if pbox is not None:
+            if active:
+                pbox.height = None
+                pbox.expand = True
+                pbox.border_radius = 0
+                pbox.border = None
+            else:
+                pbox.expand = False
+                pbox.height = refs.get("normal_player_h", 220)
+                pbox.border_radius = 12
+                pbox.border = ft.Border.all(1, BORDER)
+        if self.video_control is not None:
+            no_ctrl = {
+                fv.VideoControlsMode.NORMAL: None,
+                fv.VideoControlsMode.FULLSCREEN: None,
+                fv.VideoControlsMode.DEFAULT: None,
+            }
+            self.video_control.controls = no_ctrl if active else self._make_video_controls()
+        try:
             self.page.update()
+        except Exception:
+            pass
+
+    async def _enter_pip(self):
+        if self.video_control is None or self.in_pip:
+            return
+        if self.in_fullscreen:
+            self.in_fullscreen = False
+            self.video_control.fullscreen = False
+            try:
+                self.video_control.update()
+            except Exception:
+                pass
+            await asyncio.sleep(0.25)
+        self.in_pip = True
+        self._apply_pip_visual(True)
+        await asyncio.sleep(0.08)
+        entered = await self.pip_service.enter_pip(16, 9)
+        if not entered:
+            self.in_pip = False
+            self._apply_pip_visual(False)
+            if is_android_env():
+                self._toast("Включите «Картинка в картинке» для TitleDownloader в настройках Android", "#7f1d1d")
+            else:
+                self._toast("Системный PiP доступен на Android 8+")
+
+    def _on_pip_changed(self, e):
+        active = bool(e.data)
+        if active:
+            if not self.in_pip:
+                self.in_pip = True
+                self._apply_pip_visual(True)
+        else:
+            if self.in_pip:
+                self.in_pip = False
+                self._suppress_resize_until = time.monotonic() + 0.9
+                self._apply_pip_visual(False)
+                self.page.run_task(self._post_fullscreen_check, self.play_seq)
 
     async def _step_episode(self, delta: int):
         season = self._current_season()
@@ -2160,6 +2428,8 @@ class TitleDownloaderApp:
     async def _cleanup_player(self, save_progress: bool = True):
         if save_progress and self.current_card and self.current_ep:
             self._save_current_history()
+        self.in_fullscreen = False
+        self.in_pip = False
         v = self.video_control
         self.video_control = None
         self.play_seq += 1
@@ -2354,90 +2624,198 @@ class TitleDownloaderApp:
             content=ft.Column(expand=True, spacing=10, controls=[header, self._dl_list_holder]),
         )
 
+    def _dl_task_actions(self, t: dict, ep_part: str) -> list:
+        st = t["status"]
+        acts = []
+        if st in ("downloading", "queued", "resolving"):
+            acts.append(ft.OutlinedButton("Пауза", on_click=lambda e, tid=t["id"]: self._dl_action(tid, "pause")))
+            acts.append(ft.OutlinedButton("Отмена", on_click=lambda e, tid=t["id"]: self._dl_action(tid, "cancel")))
+        elif st == "paused":
+            acts.append(ft.Button("Продолжить", bgcolor=ACCENT, color="#ffffff", on_click=lambda e, tid=t["id"]: self._dl_action(tid, "resume")))
+            acts.append(ft.OutlinedButton("Отмена", on_click=lambda e, tid=t["id"]: self._dl_action(tid, "cancel")))
+        elif st == "completed":
+            if t.get("output_path") and os.path.exists(t["output_path"]):
+                acts.append(
+                    ft.Button(
+                        "Смотреть",
+                        icon=ft.Icons.PLAY_ARROW,
+                        bgcolor=ACCENT,
+                        color="#ffffff",
+                        on_click=lambda e, path=t["output_path"], name=t["title"] + ep_part: self._play_local_file_dialog(path, name),
+                    )
+                )
+            acts.append(ft.IconButton(icon=ft.Icons.CLOSE, icon_color=TEXT_DIM, tooltip="Убрать из списка", on_click=lambda e, tid=t["id"]: self._dl_action(tid, "remove")))
+        else:
+            acts.append(ft.Button("Повторить", bgcolor=ACCENT, color="#ffffff", on_click=lambda e, tid=t["id"]: self._dl_action(tid, "retry")))
+            acts.append(ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, icon_color=RED, on_click=lambda e, tid=t["id"]: self._dl_action(tid, "remove")))
+        return acts
+
+    def _dl_format_meta(self, t: dict) -> str:
+        st = t["status"]
+        meta = [t.get("translation", ""), t.get("resolved_quality") or t.get("requested_quality", "")]
+        if t.get("segments_total") and st != "completed":
+            meta.append(f"{t['segments_done']}/{t['segments_total']} сегм.")
+        if t.get("bytes_downloaded"):
+            meta.append(format_bytes(t["bytes_downloaded"]))
+        if t.get("speed_bps"):
+            meta.append(f"{format_bytes(t['speed_bps'])}/с")
+        eta = format_eta(t.get("eta_sec", 0))
+        if eta:
+            meta.append(eta)
+        return " · ".join(x for x in meta if x)
+
+    def _make_dl_card_entry(self, t: dict) -> dict:
+        st = t["status"]
+        ep_part = f" · S{t['season']:02d}E{t['episode']:02d}" if (t["is_serial"] and t["episode"]) else ""
+        st_color = GREEN if st == "completed" else (RED if st == "error" else (AMBER if st == "paused" else ACCENT))
+        status_txt = ft.Text(f"{STATUS_LABELS.get(st, st)} · {t['progress']}%", size=11, weight=ft.FontWeight.W_600, color=st_color)
+        bar = ft.ProgressBar(value=max(0.0, min(1.0, float(t["progress"]) / 100.0)), color=st_color, bgcolor=BG, border_radius=4)
+        meta_txt = ft.Text(self._dl_format_meta(t), size=11, color=TEXT_DIM, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS)
+        err_txt = ft.Text(t.get("error") or "", size=11, color=RED, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS, visible=bool(t.get("error")))
+        path_txt = ft.Text(t.get("output_path") or "", size=10, color=TEXT_DIM, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, visible=bool(t.get("output_path") and st == "completed"))
+        acts_row = ft.Row(wrap=True, spacing=6, run_spacing=6, controls=self._dl_task_actions(t, ep_part))
+        card = ft.Container(
+            key=f"dl_{t['id']}",
+            bgcolor=BG_CARD,
+            border=ft.Border.all(1, BORDER),
+            border_radius=12,
+            padding=ft.Padding.all(10),
+            content=ft.Column(
+                spacing=6,
+                controls=[
+                    ft.Row(
+                        spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Text(t["title"] + ep_part, size=13, weight=ft.FontWeight.W_600, color=TEXT, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                            status_txt,
+                        ],
+                    ),
+                    bar,
+                    meta_txt,
+                    err_txt,
+                    path_txt,
+                    acts_row,
+                ],
+            ),
+        )
+        return {
+            "card": card,
+            "ep_part": ep_part,
+            "status_txt": status_txt,
+            "bar": bar,
+            "meta_txt": meta_txt,
+            "err_txt": err_txt,
+            "path_txt": path_txt,
+            "acts_row": acts_row,
+            "last_sig": (st, t["progress"], meta_txt.value, t.get("error") or "", t.get("output_path") or ""),
+            "last_status": st,
+        }
+
+    def _make_empty_downloads_box(self) -> ft.Container:
+        return ft.Container(
+            expand=True,
+            alignment=ft.Alignment.CENTER,
+            content=ft.Column(
+                alignment=ft.MainAxisAlignment.CENTER,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                spacing=8,
+                controls=[
+                    ft.Icon(ft.Icons.DOWNLOAD_DONE, size=44, color=TEXT_DIM),
+                    ft.Text("Очередь загрузок пуста", size=14, color=TEXT_DIM),
+                    ft.Text("Откройте тайтл и нажмите «Скачать MP4»", size=12, color=TEXT_DIM),
+                ],
+            ),
+        )
+
     def _build_downloads_list_inner(self) -> ft.Control:
         tasks = self.downloader.list_tasks()
+        self._dl_card_refs = {}
+        self._dl_rendered_ids = []
         if not tasks:
-            return ft.Container(
-                expand=True,
-                alignment=ft.Alignment.CENTER,
-                content=ft.Column(
-                    alignment=ft.MainAxisAlignment.CENTER,
-                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                    spacing=8,
-                    controls=[
-                        ft.Icon(ft.Icons.DOWNLOAD_DONE, size=44, color=TEXT_DIM),
-                        ft.Text("Очередь загрузок пуста", size=14, color=TEXT_DIM),
-                        ft.Text("Откройте тайтл и нажмите «Скачать MP4»", size=12, color=TEXT_DIM),
-                    ],
-                ),
-            )
+            self._dl_listview = None
+            return self._make_empty_downloads_box()
         cards = []
         for t in tasks:
+            entry = self._make_dl_card_entry(t)
+            self._dl_card_refs[t["id"]] = entry
+            self._dl_rendered_ids.append(t["id"])
+            cards.append(entry["card"])
+        self._dl_listview = ft.ListView(key="dl_listview", expand=True, spacing=8, controls=cards)
+        return self._dl_listview
+
+    def _sync_downloads_ui(self):
+        if self._dl_list_holder is None:
+            return
+        tasks = self.downloader.list_tasks()
+        ids = [t["id"] for t in tasks]
+        if not tasks:
+            if self._dl_listview is not None or self._dl_rendered_ids:
+                self._dl_listview = None
+                self._dl_card_refs = {}
+                self._dl_rendered_ids = []
+                self._dl_list_holder.content = self._make_empty_downloads_box()
+                try:
+                    self._dl_list_holder.update()
+                except Exception:
+                    pass
+            return
+
+        if self._dl_listview is None:
+            self._dl_list_holder.content = self._build_downloads_list_inner()
+            try:
+                self._dl_list_holder.update()
+            except Exception:
+                pass
+            return
+
+        if ids != self._dl_rendered_ids:
+            new_controls = []
+            new_refs = {}
+            for t in tasks:
+                tid = t["id"]
+                if tid in self._dl_card_refs:
+                    new_refs[tid] = self._dl_card_refs[tid]
+                else:
+                    new_refs[tid] = self._make_dl_card_entry(t)
+                new_controls.append(new_refs[tid]["card"])
+            self._dl_card_refs = new_refs
+            self._dl_rendered_ids = ids
+            self._dl_listview.controls = new_controls
+            try:
+                self._dl_listview.update()
+            except Exception:
+                pass
+
+        for t in tasks:
+            ref = self._dl_card_refs.get(t["id"])
+            if not ref:
+                continue
             st = t["status"]
-            ep_part = f" · S{t['season']:02d}E{t['episode']:02d}" if (t["is_serial"] and t["episode"]) else ""
-            meta = [t.get("translation", ""), t.get("resolved_quality") or t.get("requested_quality", "")]
-            if t.get("segments_total") and st != "completed":
-                meta.append(f"{t['segments_done']}/{t['segments_total']} сегм.")
-            if t.get("bytes_downloaded"):
-                meta.append(format_bytes(t["bytes_downloaded"]))
-            if t.get("speed_bps"):
-                meta.append(f"{format_bytes(t['speed_bps'])}/с")
-            eta = format_eta(t.get("eta_sec", 0))
-            if eta:
-                meta.append(eta)
-
+            meta_str = self._dl_format_meta(t)
+            err_str = t.get("error") or ""
+            path_str = t.get("output_path") or ""
+            sig = (st, t["progress"], meta_str, err_str, path_str)
+            if sig == ref["last_sig"]:
+                continue
             st_color = GREEN if st == "completed" else (RED if st == "error" else (AMBER if st == "paused" else ACCENT))
-            acts = []
-            if st in ("downloading", "queued", "resolving"):
-                acts.append(ft.OutlinedButton("Пауза", on_click=lambda e, tid=t["id"]: self._dl_action(tid, "pause")))
-                acts.append(ft.OutlinedButton("Отмена", on_click=lambda e, tid=t["id"]: self._dl_action(tid, "cancel")))
-            elif st == "paused":
-                acts.append(ft.Button("Продолжить", bgcolor=ACCENT, color="#ffffff", on_click=lambda e, tid=t["id"]: self._dl_action(tid, "resume")))
-                acts.append(ft.OutlinedButton("Отмена", on_click=lambda e, tid=t["id"]: self._dl_action(tid, "cancel")))
-            elif st == "completed":
-                if t.get("output_path") and os.path.exists(t["output_path"]):
-                    acts.append(
-                        ft.Button(
-                            "Смотреть",
-                            icon=ft.Icons.PLAY_ARROW,
-                            bgcolor=ACCENT,
-                            color="#ffffff",
-                            on_click=lambda e, path=t["output_path"], name=t["title"] + ep_part: self._play_local_file_dialog(path, name),
-                        )
-                    )
-                acts.append(ft.IconButton(icon=ft.Icons.CLOSE, icon_color=TEXT_DIM, tooltip="Убрать из списка", on_click=lambda e, tid=t["id"]: self._dl_action(tid, "remove")))
-            else:
-                acts.append(ft.Button("Повторить", bgcolor=ACCENT, color="#ffffff", on_click=lambda e, tid=t["id"]: self._dl_action(tid, "retry")))
-                acts.append(ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, icon_color=RED, on_click=lambda e, tid=t["id"]: self._dl_action(tid, "remove")))
-
-            col_items = [
-                ft.Row(
-                    spacing=8,
-                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    controls=[
-                        ft.Text(t["title"] + ep_part, size=13, weight=ft.FontWeight.W_600, color=TEXT, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                        ft.Text(f"{STATUS_LABELS.get(st, st)} · {t['progress']}%", size=11, weight=ft.FontWeight.W_600, color=st_color),
-                    ],
-                ),
-                ft.ProgressBar(value=max(0.0, min(1.0, float(t["progress"]) / 100.0)), color=st_color, bgcolor=BG, border_radius=4),
-                ft.Text(" · ".join(x for x in meta if x), size=11, color=TEXT_DIM, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
-            ]
-            if t.get("error"):
-                col_items.append(ft.Text(t["error"], size=11, color=RED, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS))
-            if t.get("output_path") and st == "completed":
-                col_items.append(ft.Text(t["output_path"], size=10, color=TEXT_DIM, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS))
-            col_items.append(ft.Row(wrap=True, spacing=6, run_spacing=6, controls=acts))
-
-            cards.append(
-                ft.Container(
-                    bgcolor=BG_CARD,
-                    border=ft.Border.all(1, BORDER),
-                    border_radius=12,
-                    padding=ft.Padding.all(10),
-                    content=ft.Column(spacing=6, controls=col_items),
-                )
-            )
-        return ft.ListView(expand=True, spacing=8, controls=cards)
+            ref["status_txt"].value = f"{STATUS_LABELS.get(st, st)} · {t['progress']}%"
+            ref["status_txt"].color = st_color
+            ref["bar"].value = max(0.0, min(1.0, float(t["progress"]) / 100.0))
+            ref["bar"].color = st_color
+            ref["meta_txt"].value = meta_str
+            ref["err_txt"].value = err_str
+            ref["err_txt"].visible = bool(err_str)
+            ref["path_txt"].value = path_str
+            ref["path_txt"].visible = bool(path_str and st == "completed")
+            if st != ref["last_status"]:
+                ref["acts_row"].controls = self._dl_task_actions(t, ref["ep_part"])
+                ref["last_status"] = st
+            ref["last_sig"] = sig
+            try:
+                ref["card"].update()
+            except Exception:
+                pass
 
     def _play_local_file_dialog(self, file_path: str, title: str):
         v = fv.Video(
@@ -2448,11 +2826,7 @@ class TitleDownloaderApp:
             wakelock=True,
             autoplay=True,
             filter_quality=ft.FilterQuality.MEDIUM,
-            controls=fv.MaterialVideoControls(
-                seek_on_double_tap=True,
-                seek_bar_position_color=ACCENT,
-                seek_bar_thumb_color="#818cf8",
-            ),
+            controls=self._make_video_controls(),
             expand=True,
         )
         w, h = self._dims()
@@ -2489,16 +2863,12 @@ class TitleDownloaderApp:
         if fn:
             fn(task_id)
         self._update_dl_badges(self.downloader.active_count())
-        if self._dl_list_holder is not None:
-            self._dl_list_holder.content = self._build_downloads_list_inner()
-            self.page.update()
+        self._sync_downloads_ui()
 
     def _clear_downloads(self, e):
         self.downloader.clear_finished()
         self._update_dl_badges(self.downloader.active_count())
-        if self._dl_list_holder is not None:
-            self._dl_list_holder.content = self._build_downloads_list_inner()
-            self.page.update()
+        self._sync_downloads_ui()
 
     def _build_history_view(self, is_land: bool, w: float) -> ft.Control:
         pad = 14 if is_land else 10
