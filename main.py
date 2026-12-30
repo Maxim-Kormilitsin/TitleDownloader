@@ -12,7 +12,7 @@ import webbrowser
 
 from aiohttp import web
 
-from app.config import get_app_data_dir, get_resource_path
+from app.config import Storage, get_app_data_dir, get_resource_path
 from app.server import AppServer, find_free_port
 
 
@@ -210,13 +210,15 @@ def launch_desktop(url: str, window_controller: WindowController, force_browser:
             cache_dir.mkdir(parents=True, exist_ok=True)
             icon_path = get_resource_path("app", "assets", "icon.ico")
             icon_arg = str(icon_path) if icon_path.is_file() else None
+            theme_mode = Storage().get_settings().get("theme_mode", "dark")
+            init_bg = "#f4f6fb" if theme_mode == "light" else "#0b0e17"
             win = webview.create_window(
                 "TitleDownloader",
                 url,
                 width=1380,
                 height=860,
                 min_size=(960, 640),
-                background_color="#0b0e17",
+                background_color=init_bg,
             )
             window_controller.attach(win)
             webview.start(

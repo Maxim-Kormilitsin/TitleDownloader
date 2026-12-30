@@ -15,6 +15,10 @@ const state = {
   history: [],
   downloads: [],
   activeDownloadsCount: 0,
+  dlSubtab: "queue",
+  offlineGroups: [],
+  offlineTotalFiles: 0,
+  confirmCallback: null,
   settings: {},
   currentCard: null,
   currentTrIndex: 0,
@@ -207,6 +211,34 @@ function toast(msg, kind = "") {
   }, 3600);
 }
 
+function applyTheme(mode) {
+  const resolved = mode === "light" ? "light" : "dark";
+  if (resolved === "light") {
+    document.documentElement.dataset.theme = "light";
+  } else {
+    delete document.documentElement.dataset.theme;
+  }
+  try {
+    localStorage.setItem("td_theme", resolved);
+  } catch (_) {}
+  const sel = $("set-theme-mode");
+  if (sel && sel.value !== resolved) {
+    sel.value = resolved;
+  }
+}
+
+function openConfirmModal(title, text, onConfirm) {
+  state.confirmCallback = onConfirm;
+  $("confirm-title").textContent = title;
+  $("confirm-text").textContent = text;
+  $("confirm-modal").classList.remove("hidden");
+}
+
+function closeConfirmModal() {
+  state.confirmCallback = null;
+  $("confirm-modal").classList.add("hidden");
+}
+
 async function apiJson(url, options = {}) {
   const res = await fetch(url, {
     headers: { "Content-Type": "application/json", ...(options.headers || {}) },
@@ -297,6 +329,7 @@ async function switchTab(tab) {
   if (tab === "bookmarks") loadBookmarks();
   if (tab === "downloads") {
     refreshDownloads();
+    loadOfflineLibrary();
     scheduleDownloadsPoll();
   }
   if (tab === "settings") loadSettings();
@@ -323,6 +356,7 @@ function destroyPlayer() {
     state.hls.destroy();
     state.hls = null;
   }
+  video.onerror = null;
   video.pause();
   video.removeAttribute("src");
   video.srcObject = null;
@@ -491,7 +525,28 @@ async function fetchCatalog(append = false) {
     if (e.name === "AbortError") return;
     statusEl.textContent = `Ошибка: ${e.message}`;
     if (!append) {
-      $("catalog-grid").innerHTML = `<div class="empty-state">Не удалось загрузить данные: ${escapeHtml(e.message)}<br><br>Проверьте настройки сети / VPN во вкладке «Настройки».</div>`;
+      await loadOfflineLibrary();
+      const offBtnHtml = state.offlineTotalFiles > 0
+        ? `<button id="btn-cat-go-offline" class="btn btn-green btn-sm">Смотреть офлайн (${state.offlineTotalFiles})</button>`
+        : "";
+      $("catalog-grid").innerHTML = `
+        <div class="empty-state" style="grid-column:1/-1;">
+          Не удалось загрузить каталог: ${escapeHtml(e.message)}<br><br>
+          Проверьте подключение к интернету или настройки сети во вкладке «Настройки».
+          <div class="empty-actions">
+            <button id="btn-cat-retry" class="btn btn-primary btn-sm">Обновить каталог</button>
+            ${offBtnHtml}
+          </div>
+        </div>`;
+      const retryBtn = $("btn-cat-retry");
+      if (retryBtn) retryBtn.addEventListener("click", () => fetchCatalog(false));
+      const offBtn = $("btn-cat-go-offline");
+      if (offBtn) {
+        offBtn.addEventListener("click", () => {
+          switchDownloadsSubtab("offline");
+          switchTab("downloads");
+        });
+      }
     }
     toast(e.message, "err");
   }
@@ -708,13 +763,32 @@ function playFromResume(opts) {
 function renderDetailHeader() {
   const c = state.currentCard;
   if (!c) return;
+  const isOffline = Boolean(c.is_offline);
   $("detail-topbar-title").textContent = c.title;
   $("detail-title").textContent = c.title;
   $("detail-subtitle").textContent = [c.title_orig, c.year || ""].filter(Boolean).join(" · ");
-  bindPosterImage($("detail-poster"), null, c, true);
-  $("detail-description").textContent = c.description || "Описание отсутствует.";
+  $("detail-offline-badge").classList.toggle("hidden", !isOffline);
+  $("btn-bookmark").classList.toggle("hidden", isOffline);
+  $("translations-panel").classList.toggle("hidden", isOffline);
+  $("player-quality").classList.toggle("hidden", isOffline);
+  $("btn-dl-current").classList.toggle("hidden", isOffline);
+  $("btn-copy-m3u8").classList.toggle("hidden", isOffline);
+  $("btn-ext-player").textContent = isOffline ? "Системный плеер" : "Внешний";
+  const dlQWrap = document.querySelector(".dl-quality-wrap");
+  if (dlQWrap) dlQWrap.classList.toggle("hidden", isOffline);
+  if (isOffline) {
+    const dp = $("detail-poster");
+    dp.onload = null;
+    dp.onerror = null;
+    dp.src = "/static/logo.png";
+    dp.classList.add("loaded");
+  } else {
+    bindPosterImage($("detail-poster"), null, c, true);
+  }
+  $("detail-description").textContent = c.description || (isOffline ? "Локальный просмотр скачанных файлов без интернета." : "Описание отсутствует.");
 
   const badges = [];
+  if (isOffline) badges.push('<span class="meta-chip">Локальные файлы</span>');
   if (c.rating_shiki) badges.push(`<span class="meta-chip meta-chip-gold">Shikimori ${Number(c.rating_shiki).toFixed(2)}</span>`);
   if (c.rating_kp) badges.push(`<span class="meta-chip meta-chip-gold">КП ${Number(c.rating_kp).toFixed(1)}</span>`);
   if (c.rating_imdb) badges.push(`<span class="meta-chip meta-chip-gold">IMDb ${Number(c.rating_imdb).toFixed(1)}</span>`);
@@ -726,7 +800,7 @@ function renderDetailHeader() {
 
   const genres = [...(c.genres || []), ...(c.studios || [])];
   $("detail-genres").innerHTML = genres.map((g) => `<span class="meta-chip">${escapeHtml(g)}</span>`).join("");
-  updateBookmarkButton();
+  if (!isOffline) updateBookmarkButton();
 }
 
 function renderTranslationsPanel() {
@@ -839,7 +913,8 @@ function renderEpisodesPanel() {
   }
 
   movieActions.classList.add("hidden");
-  batchControls.classList.remove("hidden");
+  const isOffline = Boolean(state.currentCard && state.currentCard.is_offline);
+  batchControls.classList.toggle("hidden", isOffline);
 
   if (tr.seasons.length > 1) {
     seasonsWrap.classList.remove("hidden");
@@ -860,7 +935,7 @@ function renderEpisodesPanel() {
 
   const season = getCurrentSeason();
   const eps = season ? season.episodes : [];
-  $("episodes-panel-title").textContent = `Серии (${eps.length})`;
+  $("episodes-panel-title").textContent = isOffline ? `Скачанные серии (${eps.length})` : `Серии (${eps.length})`;
 
   const frag = document.createDocumentFragment();
   for (const ep of eps) {
@@ -874,39 +949,45 @@ function renderEpisodesPanel() {
     const row = document.createElement("div");
     row.className = `ep-row ${isPlaying ? "playing" : ""}`;
 
-    const cb = document.createElement("input");
-    cb.type = "checkbox";
-    cb.className = "ep-check";
-    cb.checked = state.selectedEpisodes.has(key);
-    cb.addEventListener("change", () => {
-      if (cb.checked) state.selectedEpisodes.add(key);
-      else state.selectedEpisodes.delete(key);
-      updateSelectedButton();
-    });
+    if (!isOffline) {
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.className = "ep-check";
+      cb.checked = state.selectedEpisodes.has(key);
+      cb.addEventListener("change", () => {
+        if (cb.checked) state.selectedEpisodes.add(key);
+        else state.selectedEpisodes.delete(key);
+        updateSelectedButton();
+      });
+      row.appendChild(cb);
+    }
 
     const main = document.createElement("div");
     main.className = "ep-main";
-    const epName = ep.title ? `Серия ${ep.episode} · ${ep.title}` : `Серия ${ep.episode}`;
+    const epName = ep.label
+      ? ep.label
+      : (ep.title ? `Серия ${ep.episode} · ${ep.title}` : `Серия ${ep.episode}`);
     const savedSec = getSavedEpisodeTime(state.currentCard, season.season, ep.episode);
     const hintText = isPlaying ? "Играет" : savedSec > 0 ? formatTime(savedSec) : "Смотреть";
     main.innerHTML = `<span class="ep-label">${escapeHtml(epName)}</span><span class="ep-play-hint">${escapeHtml(hintText)}</span>`;
     main.addEventListener("click", () => {
       state.pendingSeekTime = getSavedEpisodeTime(state.currentCard, season.season, ep.episode);
-      playEpisode({ season: season.season, episode: ep.episode, url: ep.url, title: ep.title });
+      playEpisode({ season: season.season, episode: ep.episode, url: ep.url, title: ep.title, label: ep.label });
     });
 
-    const dlBtn = document.createElement("button");
-    dlBtn.className = "btn btn-ghost btn-xs";
-    dlBtn.title = "Скачать серию";
-    dlBtn.innerHTML = "&#11015;";
-    dlBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      enqueueEpisodes([{ season: season.season, episode: ep.episode, url: ep.url }]);
-    });
-
-    row.appendChild(cb);
     row.appendChild(main);
-    row.appendChild(dlBtn);
+
+    if (!isOffline) {
+      const dlBtn = document.createElement("button");
+      dlBtn.className = "btn btn-ghost btn-xs";
+      dlBtn.title = "Скачать серию";
+      dlBtn.innerHTML = "&#11015;";
+      dlBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        enqueueEpisodes([{ season: season.season, episode: ep.episode, url: ep.url }]);
+      });
+      row.appendChild(dlBtn);
+    }
     frag.appendChild(row);
   }
   epList.appendChild(frag);
@@ -959,6 +1040,17 @@ async function playEpisode(epObj, forceRefresh = false) {
   state.currentEpisode = epObj;
   state.lastStreamEmbedUrl = epObj.url;
   renderEpisodesPanel();
+
+  if (state.currentCard && state.currentCard.is_offline) {
+    const label = `${epObj.label || `Серия ${epObj.episode}`} — Офлайн`;
+    $("now-playing-label").textContent = label;
+    $("pip-ep-label").textContent = label;
+    loadLocalVideoSource(epObj.url, state.pendingSeekTime);
+    $("btn-ext-player").disabled = false;
+    saveCurrentHistory();
+    state.pendingSeekTime = 0;
+    return;
+  }
 
   const label = tr.is_serial
     ? `Серия ${epObj.episode} — ${tr.translation_title}`
@@ -1017,8 +1109,36 @@ function populateQualitySelector(qualities) {
   }
 }
 
+function loadLocalVideoSource(filePath, seekTo = 0) {
+  const video = $("video-player");
+  if (state.hls) {
+    state.hls.destroy();
+    state.hls = null;
+  }
+  hidePlayerOverlay();
+  const rate = Number($("player-speed").value || 1);
+  const src = `/api/local-video?path=${encodeURIComponent(filePath)}`;
+  video.src = src;
+  video.onerror = () => {
+    showPlayerOverlay("Не удалось воспроизвести локальный файл (проверьте кодек или откройте в системном плеере)", false, true);
+  };
+  video.addEventListener(
+    "loadedmetadata",
+    () => {
+      if (seekTo > 1 && (!video.duration || seekTo < video.duration - 2)) {
+        video.currentTime = seekTo;
+      }
+      video.playbackRate = rate;
+      video.play().catch(() => {});
+    },
+    { once: true }
+  );
+  video.load();
+}
+
 function loadHlsSource(qualityObj, seekTo = 0, tryDirect = true) {
   const video = $("video-player");
+  video.onerror = null;
   state.activeQuality = qualityObj.quality;
   $("player-quality").value = qualityObj.quality;
 
@@ -1156,6 +1276,7 @@ function saveCurrentHistory(useBeacon = false) {
   const ep = state.currentEpisode;
   if (!c || !tr || !ep) return Promise.resolve();
   const video = $("video-player");
+  const isOffline = Boolean(c.is_offline);
   const entry = {
     group_key: c.group_key,
     kodik_id: tr.kodik_id,
@@ -1169,17 +1290,21 @@ function saveCurrentHistory(useBeacon = false) {
     imdb_id: c.imdb_id,
     mdl_id: c.mdl_id,
     is_serial: tr.is_serial,
+    is_offline: isOffline,
+    offline_path: isOffline ? (ep.url || "") : "",
     translation_id: tr.translation_id,
     translation_title: tr.translation_title,
     season: ep.season || 0,
     episode: ep.episode || 1,
     time: Math.floor(video.currentTime > 1 ? video.currentTime : state.pendingSeekTime || 0),
     duration: Math.floor(video.duration || 0),
-    card: {
-      ...c,
-      translations: [tr],
-      translations_loaded: false,
-    },
+    card: isOffline
+      ? null
+      : {
+          ...c,
+          translations: [tr],
+          translations_loaded: false,
+        },
   };
   if (useBeacon && navigator.sendBeacon) {
     const blob = new Blob([JSON.stringify(entry)], { type: "application/json" });
@@ -1230,8 +1355,18 @@ function renderHistory() {
         <button class="btn btn-ghost btn-sm act-del">Удалить</button>
       </div>
     `;
-    bindPosterImage(el.querySelector(".history-poster"), null, h, true);
+    const imgEl = el.querySelector(".history-poster");
+    const isOffHist = Boolean(h.is_offline || String(h.group_key || "").startsWith("offline:"));
+    if (isOffHist) {
+      imgEl.src = "/static/logo.png";
+    } else {
+      bindPosterImage(imgEl, null, h, true);
+    }
     el.querySelector(".act-resume").addEventListener("click", () => {
+      if (isOffHist) {
+        resumeOfflineHistory(h);
+        return;
+      }
       openTitleDetail(h.card || h, {
         translation_id: h.translation_id,
         kodik_id: h.kodik_id,
@@ -1284,16 +1419,307 @@ const STATUS_LABELS = {
 
 async function refreshDownloads() {
   try {
+    const prevActive = state.activeDownloadsCount;
     const data = await apiJson("/api/downloads");
     state.downloads = data.tasks || [];
     state.activeDownloadsCount = data.active_count || 0;
     const badge = $("nav-dl-badge");
     badge.textContent = String(state.activeDownloadsCount);
     badge.classList.toggle("hidden", state.activeDownloadsCount === 0);
-    if (state.activeTab === "downloads") {
+    const qBadge = $("dl-queue-count");
+    if (qBadge) {
+      qBadge.textContent = String(state.activeDownloadsCount);
+      qBadge.classList.toggle("hidden", state.activeDownloadsCount === 0);
+    }
+    if (prevActive > state.activeDownloadsCount) {
+      loadOfflineLibrary();
+    }
+    if (state.activeTab === "downloads" && state.dlSubtab === "queue") {
       renderDownloads();
     }
   } catch (_) {}
+}
+
+function switchDownloadsSubtab(subtab) {
+  state.dlSubtab = subtab === "offline" ? "offline" : "queue";
+  const isQ = state.dlSubtab === "queue";
+  $("tab-dl-queue").classList.toggle("active", isQ);
+  $("tab-dl-offline").classList.toggle("active", !isQ);
+  $("downloads-list").classList.toggle("hidden", !isQ);
+  $("offline-library-list").classList.toggle("hidden", isQ);
+  $("btn-dl-clear").classList.toggle("hidden", !isQ);
+  $("btn-dl-refresh-offline").classList.toggle("hidden", isQ);
+  if (isQ) {
+    renderDownloads();
+  } else {
+    loadOfflineLibrary();
+  }
+}
+
+async function loadOfflineLibrary() {
+  try {
+    const data = await apiJson("/api/offline");
+    state.offlineGroups = data.groups || [];
+    state.offlineTotalFiles = Number(data.total_files || 0);
+    const cntEl = $("dl-offline-count");
+    if (cntEl) cntEl.textContent = String(state.offlineTotalFiles);
+    const dirEl = $("dl-dir-subtitle");
+    if (dirEl && data.download_dir) dirEl.textContent = data.download_dir;
+    if (state.activeTab === "downloads" && state.dlSubtab === "offline") {
+      renderOfflineLibrary();
+    }
+  } catch (_) {}
+}
+
+function renderOfflineLibrary() {
+  const box = $("offline-library-list");
+  if (!box) return;
+  box.innerHTML = "";
+  if (!state.offlineGroups.length) {
+    box.innerHTML = `
+      <div class="empty-state">
+        Нет скачанных серий.<br><br>
+        Скачайте серии из каталога — они автоматически появятся здесь и будут доступны для просмотра без интернета.
+      </div>`;
+    return;
+  }
+  const histByKey = {};
+  for (const h of state.history || []) {
+    if (h.group_key) histByKey[h.group_key] = h;
+  }
+
+  for (const grp of state.offlineGroups) {
+    const gKey = `offline:${grp.group_title}`;
+    const savedH = histByKey[gKey];
+    const progMap = (savedH && savedH.episodes_progress) || {};
+
+    const card = document.createElement("div");
+    card.className = "offline-group-card";
+    card.innerHTML = `
+      <div class="offline-group-head">
+        <div>
+          <div class="offline-group-title">${escapeHtml(grp.group_title)}</div>
+          <div class="offline-group-meta">${grp.count} файл. · ${formatBytes(grp.total_size)}</div>
+        </div>
+        <div class="dl-actions">
+          <button class="btn btn-primary btn-sm act-play-grp">&#9654; Смотреть</button>
+          <button class="btn btn-secondary btn-sm act-open-grp-dir">Папка</button>
+        </div>
+      </div>
+      <div class="offline-ep-list"></div>
+    `;
+    card.querySelector(".act-play-grp").addEventListener("click", () => openOfflinePlayer(grp, null));
+    card.querySelector(".act-open-grp-dir").addEventListener("click", () => {
+      apiJson("/api/open-folder", { method: "POST", body: JSON.stringify({ path: grp.folder || "" }) });
+    });
+
+    const epWrap = card.querySelector(".offline-ep-list");
+    for (const f of grp.files || []) {
+      const epKey = `${Number(f.season || 0)}:${Number(f.episode || 0)}`;
+      const epProg = progMap[epKey];
+      const tSec = epProg ? Number(epProg.time || 0) : 0;
+      const meta = [formatBytes(f.size)];
+      if (f.quality) meta.push(f.quality);
+      if (tSec > 5) meta.push(`остановлено на ${formatTime(tSec)}`);
+
+      const row = document.createElement("div");
+      row.className = `offline-ep-row ${tSec > 5 ? "has-progress" : ""}`;
+      row.innerHTML = `
+        <div class="offline-ep-main">
+          <div class="offline-ep-name">&#9654; ${escapeHtml(f.ep_label)}</div>
+          <div class="offline-ep-meta">${escapeHtml(meta.join(" · "))}</div>
+        </div>
+        <div class="dl-actions">
+          <button class="btn btn-secondary btn-xs act-sys">Файл</button>
+          <button class="btn btn-danger btn-xs act-del">Удалить</button>
+        </div>
+      `;
+      row.querySelector(".offline-ep-main").addEventListener("click", () => openOfflinePlayer(grp, f));
+      row.querySelector(".act-sys").addEventListener("click", (e) => {
+        e.stopPropagation();
+        apiJson("/api/open-file", { method: "POST", body: JSON.stringify({ path: f.path }) });
+      });
+      row.querySelector(".act-del").addEventListener("click", (e) => {
+        e.stopPropagation();
+        openConfirmModal(
+          "Удалить скачанный файл?",
+          `${f.ep_label}\n${f.filename} (${formatBytes(f.size)})`,
+          async () => {
+            try {
+              const res = await apiJson("/api/offline/delete", {
+                method: "POST",
+                body: JSON.stringify({ path: f.path }),
+              });
+              state.offlineGroups = res.groups || [];
+              state.offlineTotalFiles = Number(res.total_files || 0);
+              const cntEl = $("dl-offline-count");
+              if (cntEl) cntEl.textContent = String(state.offlineTotalFiles);
+              renderOfflineLibrary();
+              toast("Файл удалён", "ok");
+            } catch (err) {
+              toast(err.message, "err");
+            }
+          }
+        );
+      });
+      epWrap.appendChild(row);
+    }
+
+    box.appendChild(card);
+  }
+}
+
+function openOfflinePlayer(group, fileEntry = null, seekOverride = null) {
+  const files = (group && group.files) || [];
+  if (!files.length) {
+    toast("Файлы не найдены", "err");
+    return;
+  }
+  if (state.translationsAbort) state.translationsAbort.abort();
+  if (state.resolveAbort) state.resolveAbort.abort();
+  destroyPlayer();
+
+  const bySeason = new Map();
+  for (const f of files) {
+    const s = Number(f.season || 0);
+    if (!bySeason.has(s)) bySeason.set(s, []);
+    bySeason.get(s).push(f);
+  }
+
+  const seasons = [];
+  const pathToLoc = new Map();
+  const sortedSeasons = Array.from(bySeason.keys()).sort((a, b) => a - b);
+  sortedSeasons.forEach((sNum, sIdx) => {
+    const used = new Set();
+    const sEps = [];
+    bySeason.get(sNum).forEach((f, idx) => {
+      let epN = Number(f.episode || 0);
+      if (epN <= 0 || used.has(epN)) {
+        epN = idx + 1;
+        while (used.has(epN)) epN += 1;
+      }
+      used.add(epN);
+      const epObj = {
+        season: sNum,
+        episode: epN,
+        url: f.path,
+        label: f.ep_label,
+        title: f.quality || "",
+      };
+      sEps.push(epObj);
+      pathToLoc.set(String(f.path).toLowerCase(), { sIdx, sNum, epObj });
+    });
+    seasons.push({
+      season: sNum,
+      title: sNum > 0 ? `Сезон ${sNum}` : "Скачанные серии",
+      episodes: sEps,
+    });
+  });
+
+  const grpTitle = group.group_title || "Офлайн";
+  state.currentCard = {
+    group_key: `offline:${grpTitle}`,
+    kodik_id: `offline:${grpTitle}`,
+    title: grpTitle,
+    title_orig: `Офлайн · ${files.length} файл. · ${formatBytes(group.total_size || 0)}`,
+    poster: "",
+    posters: [],
+    year: 0,
+    is_serial: true,
+    is_offline: true,
+    translations_loaded: true,
+    translations: [
+      {
+        kodik_id: `offline:${grpTitle}`,
+        translation_id: 0,
+        translation_title: "Офлайн",
+        translation_type: "voice",
+        episodes_count: files.length,
+        is_serial: true,
+        seasons,
+      },
+    ],
+  };
+  state.currentTrIndex = 0;
+  state.currentSeasonIndex = 0;
+  state.currentEpisode = null;
+  state.selectedEpisodes.clear();
+
+  let targetLoc = null;
+  if (fileEntry && fileEntry.path) {
+    targetLoc = pathToLoc.get(String(fileEntry.path).toLowerCase()) || null;
+  }
+  if (!targetLoc) {
+    const savedH = getHistoryForCard(state.currentCard);
+    if (savedH && savedH.offline_path) {
+      targetLoc = pathToLoc.get(String(savedH.offline_path).toLowerCase()) || null;
+    }
+    if (!targetLoc && savedH) {
+      seasons.forEach((s, si) => {
+        if (!targetLoc && s.season === Number(savedH.season || 0)) {
+          const epM = s.episodes.find((x) => x.episode === Number(savedH.episode || 1));
+          if (epM) targetLoc = { sIdx: si, sNum: s.season, epObj: epM };
+        }
+      });
+    }
+  }
+  if (!targetLoc) {
+    targetLoc = { sIdx: 0, sNum: seasons[0].season, epObj: seasons[0].episodes[0] };
+  }
+
+  state.currentSeasonIndex = targetLoc.sIdx;
+  switchTab("detail");
+  renderDetailHeader();
+  renderEpisodesPanel();
+
+  const seek =
+    seekOverride !== null && seekOverride !== undefined
+      ? Number(seekOverride || 0)
+      : getSavedEpisodeTime(state.currentCard, targetLoc.sNum, targetLoc.epObj.episode);
+  state.pendingSeekTime = seek;
+  playEpisode(targetLoc.epObj);
+}
+
+async function playCompletedDownload(filePath, fallbackTitle) {
+  await loadOfflineLibrary();
+  const norm = String(filePath || "").toLowerCase();
+  for (const grp of state.offlineGroups) {
+    for (const f of grp.files || []) {
+      if (String(f.path || "").toLowerCase() === norm) {
+        openOfflinePlayer(grp, f);
+        return;
+      }
+    }
+  }
+  openOfflinePlayer(
+    {
+      group_title: fallbackTitle || "Офлайн",
+      count: 1,
+      total_size: 0,
+      files: [{ path: filePath, filename: fallbackTitle, ep_label: fallbackTitle || "Видео", season: 0, episode: 1, size: 0, quality: "" }],
+    },
+    { path: filePath }
+  );
+}
+
+async function resumeOfflineHistory(h) {
+  await loadOfflineLibrary();
+  const offPath = String(h.offline_path || "").toLowerCase();
+  const gTitle = String(h.title || "").trim();
+  for (const grp of state.offlineGroups) {
+    if (offPath) {
+      const m = (grp.files || []).find((f) => String(f.path || "").toLowerCase() === offPath);
+      if (m) {
+        openOfflinePlayer(grp, m, Number(h.time || 0));
+        return;
+      }
+    }
+    if (grp.group_title === gTitle) {
+      openOfflinePlayer(grp, null, Number(h.time || 0));
+      return;
+    }
+  }
+  toast("Локальный файл больше не найден на диске", "err");
 }
 
 function scheduleDownloadsPoll() {
@@ -1336,7 +1762,8 @@ function renderDownloads() {
       actionsHtml += `<button class="btn btn-primary btn-xs" data-act="resume">Продолжить</button>`;
       actionsHtml += `<button class="btn btn-danger btn-xs" data-act="cancel">Отмена</button>`;
     } else if (t.status === "completed") {
-      actionsHtml += `<button class="btn btn-primary btn-xs" data-act="open-file">Открыть</button>`;
+      actionsHtml += `<button class="btn btn-primary btn-xs" data-act="play-offline">Смотреть</button>`;
+      actionsHtml += `<button class="btn btn-secondary btn-xs" data-act="open-file">Файл</button>`;
       actionsHtml += `<button class="btn btn-secondary btn-xs" data-act="open-folder">Папка</button>`;
       actionsHtml += `<button class="btn btn-ghost btn-xs" data-act="remove">&times;</button>`;
     } else if (t.status === "error" || t.status === "cancelled") {
@@ -1360,7 +1787,9 @@ function renderDownloads() {
     el.querySelectorAll("[data-act]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const act = btn.dataset.act;
-        if (act === "open-file") {
+        if (act === "play-offline") {
+          playCompletedDownload(t.output_path, t.title + epPart);
+        } else if (act === "open-file") {
           await apiJson("/api/open-file", { method: "POST", body: JSON.stringify({ path: t.output_path }) });
         } else if (act === "open-folder") {
           await apiJson("/api/open-folder", { method: "POST", body: JSON.stringify({ path: t.output_path }) });
@@ -1380,6 +1809,7 @@ async function loadSettings() {
   try {
     const data = await apiJson("/api/settings");
     state.settings = data.settings || {};
+    applyTheme(state.settings.theme_mode || "dark");
     $("set-download-dir").value = state.settings.download_dir || "";
     $("set-default-quality").value = state.settings.default_quality || "max";
     $("set-max-downloads").value = state.settings.max_concurrent_downloads || 2;
@@ -1418,6 +1848,7 @@ function toggleProxyField() {
 
 async function saveSettings() {
   const patch = {
+    theme_mode: $("set-theme-mode").value === "light" ? "light" : "dark",
     download_dir: $("set-download-dir").value.trim(),
     default_quality: $("set-default-quality").value,
     max_concurrent_downloads: Number($("set-max-downloads").value || 2),
@@ -1615,7 +2046,15 @@ function bindEvents() {
     );
   });
 
-  $("btn-ext-player").addEventListener("click", async () => {
+    $("btn-ext-player").addEventListener("click", async () => {
+    if (state.currentCard && state.currentCard.is_offline && state.currentEpisode?.url) {
+      await apiJson("/api/open-file", {
+        method: "POST",
+        body: JSON.stringify({ path: state.currentEpisode.url }),
+      });
+      toast("Файл открыт в системном плеере", "ok");
+      return;
+    }
     const chosen = state.resolvedStream?.qualities?.find((q) => q.quality === state.activeQuality) || state.resolvedStream?.qualities?.[0];
     if (!chosen) return;
     await apiJson("/api/open-external-player", {
@@ -1752,6 +2191,26 @@ function bindEvents() {
     refreshDownloads();
   });
 
+  $("btn-dl-refresh-offline").addEventListener("click", () => loadOfflineLibrary());
+  document.querySelectorAll(".dl-subtab").forEach((btn) => {
+    btn.addEventListener("click", () => switchDownloadsSubtab(btn.dataset.dlSubtab));
+  });
+
+  $("btn-confirm-close").addEventListener("click", closeConfirmModal);
+  $("btn-confirm-cancel").addEventListener("click", closeConfirmModal);
+  $("btn-confirm-ok").addEventListener("click", async () => {
+    const cb = state.confirmCallback;
+    closeConfirmModal();
+    if (cb) await cb();
+  });
+
+  $("set-theme-mode").addEventListener("change", () => {
+    const mode = $("set-theme-mode").value === "light" ? "light" : "dark";
+    applyTheme(mode);
+    state.settings.theme_mode = mode;
+    apiJson("/api/settings", { method: "POST", body: JSON.stringify({ theme_mode: mode }) }).catch(() => {});
+  });
+
   $("set-network-mode").addEventListener("change", toggleProxyField);
   $("btn-save-settings").addEventListener("click", saveSettings);
 
@@ -1850,7 +2309,7 @@ function stepEpisode(delta) {
   const next = season.episodes[idx + delta];
   if (!next) return;
   state.pendingSeekTime = getSavedEpisodeTime(state.currentCard, season.season, next.episode);
-  playEpisode({ season: season.season, episode: next.episode, url: next.url, title: next.title });
+  playEpisode({ season: season.season, episode: next.episode, url: next.url, title: next.title, label: next.label });
 }
 
 function runSearch() {
@@ -1891,6 +2350,7 @@ async function init() {
     .catch(() => {});
   loadBookmarks();
   loadHistory();
+  loadOfflineLibrary();
   await fetchCatalog(false);
   const st = $("splash-status");
   if (st) st.textContent = "Подготовка обложек...";

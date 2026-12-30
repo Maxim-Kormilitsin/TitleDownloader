@@ -11,7 +11,15 @@ from urllib.parse import quote, urljoin, urlparse
 
 from aiohttp import ClientTimeout, web
 
-from app.config import DEFAULT_TOKEN, MIRROR_DOMAINS, Storage, get_resource_path
+from app.config import (
+    DEFAULT_TOKEN,
+    MIRROR_DOMAINS,
+    Storage,
+    get_allowed_offline_roots,
+    get_resource_path,
+    is_path_allowed_offline,
+    scan_offline_library,
+)
 from app.downloader import DownloadManager, choose_quality, get_ffmpeg_path
 from app.kodik import KodikClient, KodikError
 
@@ -168,6 +176,9 @@ class AppServer:
         app.router.add_post("/api/downloads", self.handle_downloads_add)
         app.router.add_post("/api/downloads/clear", self.handle_downloads_clear)
         app.router.add_post("/api/downloads/{task_id}/{action}", self.handle_downloads_action)
+        app.router.add_get("/api/offline", self.handle_offline_list)
+        app.router.add_post("/api/offline/delete", self.handle_offline_delete)
+        app.router.add_get("/api/local-video", self.handle_local_video)
         app.router.add_post("/api/open-file", self.handle_open_file)
         app.router.add_post("/api/open-folder", self.handle_open_folder)
         app.router.add_post("/api/open-external-player", self.handle_open_external_player)
@@ -507,6 +518,58 @@ class AppServer:
         body = await request.json()
         ok = self.downloader.open_file(body.get("path", ""))
         return web.json_response({"ok": ok})
+
+    async def handle_offline_list(self, request: web.Request):
+        groups = await asyncio.to_thread(scan_offline_library, self.storage)
+        total_files = sum(g["count"] for g in groups)
+        return web.json_response(
+            {
+                "groups": groups,
+                "total_files": total_files,
+                "download_dir": self.storage.get_settings().get("download_dir", ""),
+            }
+        )
+
+    async def handle_offline_delete(self, request: web.Request):
+        body = await request.json()
+        raw_path = (body.get("path") or "").strip()
+        target = is_path_allowed_offline(self.storage, raw_path)
+        if target is None:
+            return web.json_response({"ok": False, "error": "Файл не найден или недоступен"}, status=404)
+        roots = get_allowed_offline_roots(self.storage)
+        try:
+            target.unlink()
+            parent = target.parent
+            if parent not in roots and parent.is_dir():
+                try:
+                    if not any(parent.iterdir()):
+                        parent.rmdir()
+                except OSError:
+                    pass
+        except OSError as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=500)
+        groups = await asyncio.to_thread(scan_offline_library, self.storage)
+        total_files = sum(g["count"] for g in groups)
+        return web.json_response({"ok": True, "groups": groups, "total_files": total_files})
+
+    async def handle_local_video(self, request: web.Request):
+        raw_path = (request.rel_url.query.get("path") or "").strip()
+        target = is_path_allowed_offline(self.storage, raw_path)
+        if target is None:
+            return web.Response(status=404, text="Local video not found")
+        mime_map = {
+            ".mp4": "video/mp4",
+            ".m4v": "video/mp4",
+            ".webm": "video/webm",
+            ".mkv": "video/x-matroska",
+            ".ts": "video/mp2t",
+        }
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "no-cache",
+            "Content-Type": mime_map.get(target.suffix.lower(), "application/octet-stream"),
+        }
+        return web.FileResponse(target, headers=headers)
 
     async def handle_open_folder(self, request: web.Request):
         body = await request.json()

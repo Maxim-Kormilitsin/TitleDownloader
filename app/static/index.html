@@ -6,6 +6,7 @@
   <title>TitleDownloader</title>
   <link rel="icon" type="image/x-icon" href="/static/favicon.ico">
   <link rel="icon" type="image/png" href="/static/logo.png">
+  <script>(function(){try{if(localStorage.getItem("td_theme")==="light")document.documentElement.dataset.theme="light";}catch(_){}})();</script>
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
@@ -126,6 +127,7 @@
         <div class="detail-topbar">
           <button id="btn-back" class="btn btn-ghost">&larr; Назад</button>
           <div class="detail-topbar-title" id="detail-topbar-title"></div>
+          <span id="detail-offline-badge" class="offline-badge hidden">Офлайн</span>
           <button id="btn-bookmark" class="btn btn-secondary">&#9734; В избранное</button>
         </div>
 
@@ -182,7 +184,7 @@
               </div>
             </div>
 
-            <div class="title-info-card">
+            <div class="title-info-card" id="title-info-card">
               <img id="detail-poster" class="detail-poster" alt="">
               <div class="detail-meta">
                 <h1 id="detail-title"></h1>
@@ -195,7 +197,7 @@
           </div>
 
           <div class="side-column">
-            <div class="panel">
+            <div class="panel" id="translations-panel">
               <div class="panel-head">
                 <h3>Озвучки и субтитры</h3>
                 <span id="translations-count-badge" class="pill-count">0</span>
@@ -275,13 +277,28 @@
 
       <section id="view-downloads" class="view">
         <div class="view-header">
-          <h2>Менеджер загрузок</h2>
+          <div>
+            <h2>Загрузки и офлайн</h2>
+            <div id="dl-dir-subtitle" class="view-subtitle"></div>
+          </div>
           <div class="header-actions">
+            <button id="btn-dl-refresh-offline" class="btn btn-secondary btn-sm hidden">Обновить список</button>
             <button id="btn-dl-open-dir" class="btn btn-secondary btn-sm">Открыть папку</button>
             <button id="btn-dl-clear" class="btn btn-ghost btn-sm">Очистить завершённые</button>
           </div>
         </div>
+        <div class="dl-subtabs">
+          <button id="tab-dl-queue" class="dl-subtab active" data-dl-subtab="queue">
+            <span>Очередь</span>
+            <span id="dl-queue-count" class="pill-count hidden">0</span>
+          </button>
+          <button id="tab-dl-offline" class="dl-subtab" data-dl-subtab="offline">
+            <span>Офлайн</span>
+            <span id="dl-offline-count" class="pill-count">0</span>
+          </button>
+        </div>
         <div id="downloads-list" class="downloads-list"></div>
+        <div id="offline-library-list" class="offline-library-list hidden"></div>
       </section>
 
       <section id="view-settings" class="view">
@@ -292,7 +309,14 @@
 
         <div class="settings-grid">
           <div class="panel">
-            <h3>Загрузка и видео</h3>
+            <h3>Оформление, загрузка и видео</h3>
+            <div class="form-group">
+              <label>Тема оформления</label>
+              <select id="set-theme-mode" class="select-input">
+                <option value="dark">Тёмная (по умолчанию)</option>
+                <option value="light">Светлая</option>
+              </select>
+            </div>
             <div class="form-group">
               <label>Папка для сохранения</label>
               <div class="input-row">
@@ -396,6 +420,20 @@
       <div class="modal-foot">
         <button id="btn-copy-export" class="btn btn-primary btn-sm">Копировать всё</button>
         <button id="btn-close-export-2" class="btn btn-secondary btn-sm">Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="confirm-modal" class="modal hidden">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-head">
+        <h3 id="confirm-title">Подтверждение</h3>
+        <button id="btn-confirm-close" class="btn btn-ghost btn-xs">&times;</button>
+      </div>
+      <div id="confirm-text" class="confirm-text"></div>
+      <div class="modal-foot">
+        <button id="btn-confirm-cancel" class="btn btn-secondary btn-sm">Отмена</button>
+        <button id="btn-confirm-ok" class="btn btn-danger btn-sm">Удалить</button>
       </div>
     </div>
   </div>
