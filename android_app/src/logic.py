@@ -381,6 +381,7 @@ DEFAULT_SETTINGS = {
     "proxy_url": "",
     "api_token": "",
     "preferred_mirror": "auto",
+    "theme_mode": "dark",
 }
 
 
@@ -718,13 +719,24 @@ def _extract_posters(item: dict) -> tuple:
             raw_list.append(normalize_url(val))
     fast_first = []
     shiki_list = []
+    kp_id = str(item.get("kinopoisk_id") or "").strip()
+    if kp_id.isdigit():
+        kp_thumb = f"https://st.kp.yandex.net/images/film_iphone/iphone360_{kp_id}.jpg"
+        fast_first.append(kp_thumb)
     for u in raw_list:
-        if "shikimori." in u:
-            if u not in shiki_list:
+        if "shikimori." in u or "shiki.one" in u:
+            parsed = urlparse(u)
+            p_path = parsed.path or ""
+            if p_path:
+                photon = f"https://i0.wp.com/shikimori.io{p_path}?w=360&quality=82"
+                m_one = f"https://shiki.one{p_path}"
+                m_io = f"https://shikimori.io{p_path}"
+                m_old = f"https://shikimori.one{p_path}"
+                for cand in (photon, m_one, m_io, m_old):
+                    if cand not in shiki_list:
+                        shiki_list.append(cand)
+            elif u not in shiki_list:
                 shiki_list.append(u)
-            alt = u.replace("shikimori.io", "shikimori.one") if "shikimori.io" in u else u.replace("shikimori.one", "shikimori.io")
-            if alt not in shiki_list:
-                shiki_list.append(alt)
         else:
             m_kp = re.search(r"st\.kp\.yandex\.net/images/film_big/(\d+)\.jpg", u)
             if m_kp:
@@ -2680,9 +2692,12 @@ class DownloadManager:
                         shutil.copyfileobj(in_f, out_f, length=262144)
 
 
-def _looks_like_image(data: bytes) -> bool:
+def _looks_like_image(data: bytes, url: str = "") -> bool:
     if not data or len(data) < 128:
         return False
+    if "st.kp.yandex.net" in (url or ""):
+        if data[:6] in (b"GIF87a", b"GIF89a") or len(data) < 4096:
+            return False
     if data[:3] == b"\xff\xd8\xff":
         return True
     if data[:8] == b"\x89PNG\r\n\x1a\n":
@@ -2698,25 +2713,31 @@ class PosterCache:
     def __init__(self, client: TitleClient, max_files: int = 180):
         self.client = client
         self.max_files = max_files
-        self._dir = get_temp_base_dir() / "td_poster_cache"
+        self._dir = get_temp_base_dir() / "td_poster_cache_v2"
         self._dir.mkdir(parents=True, exist_ok=True)
         self._sem = asyncio.Semaphore(6)
         self._inflight = {}
         self._host_failures = {}
         self._host_blocked_until = {}
-        self._failed_keys = TTLCache(max_size=256, ttl_sec=180.0)
+        self._failed_keys = TTLCache(max_size=256, ttl_sec=120.0)
 
-    def _cache_path(self, cache_key: str) -> Path:
+    def _cache_path(self, cache_key: str, fallback: bool = False) -> Path:
         h = hashlib.sha1(cache_key.encode("utf-8", errors="ignore")).hexdigest()[:20]
-        return self._dir / f"{h}.img"
+        return self._dir / (f"{h}.fb.img" if fallback else f"{h}.img")
 
     def get_cached(self, cache_key: str) -> str:
         if not cache_key:
             return ""
-        p = self._cache_path(cache_key)
+        p = self._cache_path(cache_key, fallback=False)
         try:
             if p.is_file() and p.stat().st_size >= 128:
                 return str(p)
+        except OSError:
+            pass
+        fb = self._cache_path(cache_key, fallback=True)
+        try:
+            if fb.is_file() and fb.stat().st_size >= 128 and (time.time() - fb.stat().st_mtime) < 600:
+                return str(fb)
         except OSError:
             pass
         return ""
@@ -2734,7 +2755,7 @@ class PosterCache:
     def _record_host_fail(self, host: str):
         cnt = self._host_failures.get(host, 0) + 1
         self._host_failures[host] = cnt
-        if cnt >= 2:
+        if cnt >= 3:
             self._host_blocked_until[host] = time.monotonic() + 120.0
 
     def _prune_old(self):
@@ -2745,6 +2766,10 @@ class PosterCache:
                 f.unlink(missing_ok=True)
         except OSError:
             pass
+
+    @staticmethod
+    def _is_screenshot_url(url: str) -> bool:
+        return "/screenshots/" in (url or "").lower()
 
     async def fetch_poster(self, cache_key: str, urls: list) -> str:
         if not cache_key or not urls:
@@ -2768,6 +2793,9 @@ class PosterCache:
                     ordered.append(nu)
             if not ordered:
                 return ""
+            real_p = [u for u in ordered if not self._is_screenshot_url(u)]
+            shot_p = [u for u in ordered if self._is_screenshot_url(u)]
+            ordered = real_p + shot_p
             client = self.client.get_shared_client()
             async with self._sem:
                 for u in ordered:
@@ -2780,10 +2808,11 @@ class PosterCache:
                             timeout=httpx.Timeout(4.5, connect=3.5),
                             headers={"Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"},
                         )
-                        if resp.status_code == 200 and _looks_like_image(resp.content):
+                        if resp.status_code == 200 and _looks_like_image(resp.content, u):
                             if host:
                                 self._record_host_ok(host)
-                            target = self._cache_path(cache_key)
+                            is_fb = self._is_screenshot_url(u)
+                            target = self._cache_path(cache_key, fallback=is_fb)
                             tmp = target.with_suffix(".tmp")
                             tmp.write_bytes(resp.content)
                             os.replace(tmp, target)
@@ -2802,9 +2831,10 @@ class PosterCache:
                             timeout=httpx.Timeout(3.5, connect=2.5),
                             headers={"Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"},
                         )
-                        if resp.status_code == 200 and _looks_like_image(resp.content):
+                        if resp.status_code == 200 and _looks_like_image(resp.content, u):
                             self._record_host_ok(host)
-                            target = self._cache_path(cache_key)
+                            is_fb = self._is_screenshot_url(u)
+                            target = self._cache_path(cache_key, fallback=is_fb)
                             tmp = target.with_suffix(".tmp")
                             tmp.write_bytes(resp.content)
                             os.replace(tmp, target)

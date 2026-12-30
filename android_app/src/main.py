@@ -44,23 +44,121 @@ except ImportError:
     )
     from src.pip_service import TitlePip
 
-BG = "#0b0e17"
-BG_ELEV = "#131826"
-BG_CARD = "#181f31"
-BG_HOVER = "#212b42"
-BORDER = "#26314a"
-TEXT = "#eef2ff"
-TEXT_DIM = "#94a3b8"
-ACCENT = "#6366f1"
-ACCENT_SOFT = "#262b54"
-GREEN = "#22c55e"
-AMBER = "#f59e0b"
-RED = "#ef4444"
-
-INPUT_BORDER = {
-    ft.ControlState.DEFAULT: ft.OutlineInputBorder(border_radius=10, side=ft.BorderSide(1, BORDER)),
-    ft.ControlState.FOCUSED: ft.OutlineInputBorder(border_radius=10, side=ft.BorderSide(1.5, ACCENT)),
+THEMES = {
+    "dark": {
+        "BG": "#0b0e17",
+        "BG_ELEV": "#131826",
+        "BG_CARD": "#181f31",
+        "BG_HOVER": "#212b42",
+        "BORDER": "#26314a",
+        "TEXT": "#eef2ff",
+        "TEXT_DIM": "#94a3b8",
+        "ACCENT": "#6366f1",
+        "ACCENT_SOFT": "#262b54",
+        "ACCENT_TEXT": "#c7d2fe",
+        "GREEN": "#22c55e",
+        "GREEN_SOFT": "#132920",
+        "GREEN_TEXT": "#bbf7d0",
+        "GREEN_BTN_FG": "#052e16",
+        "AMBER": "#f59e0b",
+        "AMBER_SOFT": "#2e2412",
+        "RED": "#ef4444",
+        "ERR_BG": "#7f1d1d",
+        "OK_BG": "#14532d",
+        "SEL_BG": "#1e3a5f",
+        "SEL_BORDER": "#38bdf8",
+        "SEL_TEXT": "#e0f2fe",
+    },
+    "light": {
+        "BG": "#f4f6fb",
+        "BG_ELEV": "#ffffff",
+        "BG_CARD": "#ffffff",
+        "BG_HOVER": "#eef2ff",
+        "BORDER": "#d5dce8",
+        "TEXT": "#0f172a",
+        "TEXT_DIM": "#475569",
+        "ACCENT": "#4f46e5",
+        "ACCENT_SOFT": "#e0e7ff",
+        "ACCENT_TEXT": "#3730a3",
+        "GREEN": "#16a34a",
+        "GREEN_SOFT": "#dcfce7",
+        "GREEN_TEXT": "#166534",
+        "GREEN_BTN_FG": "#ffffff",
+        "AMBER": "#d97706",
+        "AMBER_SOFT": "#fef3c7",
+        "RED": "#dc2626",
+        "ERR_BG": "#b91c1c",
+        "OK_BG": "#15803d",
+        "SEL_BG": "#dbeafe",
+        "SEL_BORDER": "#2563eb",
+        "SEL_TEXT": "#1e40af",
+    },
 }
+
+THEME_OPTIONS = [
+    ("dark", "Тёмная (по умолчанию)"),
+    ("light", "Светлая"),
+]
+
+BG = THEMES["dark"]["BG"]
+BG_ELEV = THEMES["dark"]["BG_ELEV"]
+BG_CARD = THEMES["dark"]["BG_CARD"]
+BG_HOVER = THEMES["dark"]["BG_HOVER"]
+BORDER = THEMES["dark"]["BORDER"]
+TEXT = THEMES["dark"]["TEXT"]
+TEXT_DIM = THEMES["dark"]["TEXT_DIM"]
+ACCENT = THEMES["dark"]["ACCENT"]
+ACCENT_SOFT = THEMES["dark"]["ACCENT_SOFT"]
+ACCENT_TEXT = THEMES["dark"]["ACCENT_TEXT"]
+GREEN = THEMES["dark"]["GREEN"]
+GREEN_SOFT = THEMES["dark"]["GREEN_SOFT"]
+GREEN_TEXT = THEMES["dark"]["GREEN_TEXT"]
+GREEN_BTN_FG = THEMES["dark"]["GREEN_BTN_FG"]
+AMBER = THEMES["dark"]["AMBER"]
+AMBER_SOFT = THEMES["dark"]["AMBER_SOFT"]
+RED = THEMES["dark"]["RED"]
+ERR_BG = THEMES["dark"]["ERR_BG"]
+OK_BG = THEMES["dark"]["OK_BG"]
+SEL_BG = THEMES["dark"]["SEL_BG"]
+SEL_BORDER = THEMES["dark"]["SEL_BORDER"]
+SEL_TEXT = THEMES["dark"]["SEL_TEXT"]
+INPUT_BORDER = {}
+
+
+def apply_theme_palette(mode: str):
+    global BG, BG_ELEV, BG_CARD, BG_HOVER, BORDER, TEXT, TEXT_DIM
+    global ACCENT, ACCENT_SOFT, ACCENT_TEXT, GREEN, GREEN_SOFT, GREEN_TEXT, GREEN_BTN_FG
+    global AMBER, AMBER_SOFT, RED, ERR_BG, OK_BG, SEL_BG, SEL_BORDER, SEL_TEXT, INPUT_BORDER
+    p = THEMES["light" if mode == "light" else "dark"]
+    BG = p["BG"]
+    BG_ELEV = p["BG_ELEV"]
+    BG_CARD = p["BG_CARD"]
+    BG_HOVER = p["BG_HOVER"]
+    BORDER = p["BORDER"]
+    TEXT = p["TEXT"]
+    TEXT_DIM = p["TEXT_DIM"]
+    ACCENT = p["ACCENT"]
+    ACCENT_SOFT = p["ACCENT_SOFT"]
+    ACCENT_TEXT = p["ACCENT_TEXT"]
+    GREEN = p["GREEN"]
+    GREEN_SOFT = p["GREEN_SOFT"]
+    GREEN_TEXT = p["GREEN_TEXT"]
+    GREEN_BTN_FG = p["GREEN_BTN_FG"]
+    AMBER = p["AMBER"]
+    AMBER_SOFT = p["AMBER_SOFT"]
+    RED = p["RED"]
+    ERR_BG = p["ERR_BG"]
+    OK_BG = p["OK_BG"]
+    SEL_BG = p["SEL_BG"]
+    SEL_BORDER = p["SEL_BORDER"]
+    SEL_TEXT = p["SEL_TEXT"]
+    INPUT_BORDER = {
+        ft.ControlState.DEFAULT: ft.OutlineInputBorder(border_radius=10, side=ft.BorderSide(1, BORDER)),
+        ft.ControlState.FOCUSED: ft.OutlineInputBorder(border_radius=10, side=ft.BorderSide(1.5, ACCENT)),
+    }
+
+
+apply_theme_palette("dark")
 
 SEARCH_MODES = [
     ("title", "По названию"),
@@ -152,6 +250,8 @@ class TitleDownloaderApp:
     def __init__(self, page: ft.Page):
         self.page = page
         self.storage = Storage()
+        self.theme_mode = "light" if self.storage.get_settings().get("theme_mode") == "light" else "dark"
+        apply_theme_palette(self.theme_mode)
         self.client = TitleClient(self.storage)
         self.poster_cache = PosterCache(self.client)
         self.downloader = DownloadManager(self.storage, self.client, on_completed=self._on_download_completed)
@@ -203,6 +303,7 @@ class TitleDownloaderApp:
         self.detail_load_seq = 0
         self._detail_refs = {}
         self._sidebar_ref = None
+        self._safe_area_ref = None
         self.pip_service = TitlePip(on_change=self._on_pip_changed)
 
         self.range_from_val = "1"
@@ -233,6 +334,19 @@ class TitleDownloaderApp:
 
     def _init_settings_draft(self):
         s = self.storage.get_settings()
+        self.set_theme = ft.Dropdown(
+            label="Тема оформления",
+            value=self.theme_mode,
+            options=[ft.DropdownOption(key=k, text=v) for k, v in THEME_OPTIONS],
+            dense=True,
+            bgcolor=BG,
+            fill_color=BG,
+            filled=True,
+            border=INPUT_BORDER,
+            text_size=13,
+            width=240,
+            on_select=self._on_theme_change,
+        )
         self.set_dl_dir = ft.TextField(
             value=s.get("download_dir", ""),
             label="Папка загрузок",
@@ -340,6 +454,39 @@ class TitleDownloaderApp:
         self.set_proxy.visible = self.set_net_mode.value == "proxy"
         self.page.update()
 
+    def _apply_theme_to_settings_controls(self):
+        for fld in (self.set_dl_dir, self.set_max_dl, self.set_seg_conc, self.set_proxy, self.set_token):
+            fld.bgcolor = BG
+            fld.border = INPUT_BORDER
+        for dd in (self.set_theme, self.set_def_q, self.set_net_mode, self.set_mirror):
+            dd.bgcolor = BG
+            dd.fill_color = BG
+            dd.border = INPUT_BORDER
+        for sw in (self.set_remux, self.set_subfolders, self.set_autonext):
+            sw.active_color = ACCENT
+
+    def _apply_theme_to_page(self):
+        self.page.theme_mode = ft.ThemeMode.LIGHT if self.theme_mode == "light" else ft.ThemeMode.DARK
+        self.page.bgcolor = BG
+        self.page.theme = ft.Theme(
+            color_scheme_seed=ACCENT,
+            scaffold_bgcolor=BG,
+            visual_density=ft.VisualDensity.COMPACT,
+        )
+        self._root_holder.bgcolor = BG
+        self._apply_theme_to_settings_controls()
+
+    def _on_theme_change(self, e):
+        new_mode = "light" if (e.control.value == "light") else "dark"
+        if new_mode == self.theme_mode:
+            return
+        self.theme_mode = new_mode
+        self.set_theme.value = self.theme_mode
+        apply_theme_palette(self.theme_mode)
+        self.storage.update_settings({"theme_mode": self.theme_mode})
+        self._apply_theme_to_page()
+        self._rebuild_ui()
+
     def _dims(self) -> tuple:
         w = float(self.page.width or 412)
         h = float(self.page.height or 915)
@@ -408,12 +555,20 @@ class TitleDownloaderApp:
             ),
         )
 
-    def _toast(self, msg: str, color: str = BG_CARD):
+    def _toast(self, msg: str, color: str = None):
         try:
+            if color == "error" or color == "#7f1d1d":
+                bg, fg = ERR_BG, "#ffffff"
+            elif color == "ok" or color == "#14532d":
+                bg, fg = OK_BG, "#ffffff"
+            elif color:
+                bg, fg = color, "#ffffff"
+            else:
+                bg, fg = BG_CARD, TEXT
             self.page.show_dialog(
                 ft.SnackBar(
-                    content=ft.Text(msg, color=TEXT, size=13),
-                    bgcolor=color,
+                    content=ft.Text(msg, color=fg, size=13),
+                    bgcolor=bg,
                     duration=ft.Duration(seconds=3),
                 )
             )
@@ -422,15 +577,9 @@ class TitleDownloaderApp:
 
     async def start(self):
         self.page.title = "TitleDownloader"
-        self.page.theme_mode = ft.ThemeMode.DARK
-        self.page.bgcolor = BG
         self.page.padding = 0
         self.page.spacing = 0
-        self.page.theme = ft.Theme(
-            color_scheme_seed=ACCENT,
-            scaffold_bgcolor=BG,
-            visual_density=ft.VisualDensity.COMPACT,
-        )
+        self._apply_theme_to_page()
         self.page.on_resize = self._on_resize
         self.page.on_app_lifecycle_state_change = self._on_lifecycle
         self.page.on_close = self._on_page_close
@@ -526,9 +675,9 @@ class TitleDownloaderApp:
             prev_land = self._last_layout_bucket[0] if self._last_layout_bucket else is_land
             if prev_land and not is_land:
                 self.filters_open = False
-            if self.in_detail and self.video_control is not None and self.last_pos_sec > 2:
-                self.pending_seek_sec = self.last_pos_sec
-                self.video_started_at = time.monotonic()
+            if self.in_detail and self._detail_refs and not self.detail_loading:
+                self._sync_detail_layout()
+                return
             self._last_layout_bucket = cur_bucket
             self._rebuild_ui()
 
@@ -596,6 +745,7 @@ class TitleDownloaderApp:
         self._dl_rendered_ids = []
         self._detail_refs = {}
         self._sidebar_ref = None
+        self._safe_area_ref = None
 
         if self.in_detail and self.current_card:
             main_body = self._build_detail_view(is_land, bucket, w, h)
@@ -610,52 +760,57 @@ class TitleDownloaderApp:
         else:
             main_body = self._build_settings_view(is_land, w)
 
-        if is_land:
-            self.page.navigation_bar = None
-            sidebar = self._build_sidebar(bucket)
-            self._sidebar_ref = sidebar
-            shell = ft.Row(
-                expand=True,
-                spacing=0,
-                vertical_alignment=ft.CrossAxisAlignment.STRETCH,
-                controls=[
-                    sidebar,
-                    ft.Container(
-                        expand=True,
-                        bgcolor=BG,
-                        content=main_body,
-                    ),
-                ],
-            )
-            self._root_holder.content = ft.SafeArea(expand=True, content=shell)
-        else:
-            active_dl = self.downloader.active_count()
-            tab_keys = [x[0] for x in NAV_ITEMS]
-            sel_idx = tab_keys.index(self.active_tab) if self.active_tab in tab_keys else 0
-            destinations = []
-            for key, label, ico, sel_ico in NAV_ITEMS:
-                badge = str(active_dl) if key == "downloads" and active_dl > 0 else None
-                destinations.append(
-                    ft.NavigationBarDestination(
-                        icon=ico,
-                        selected_icon=sel_ico,
-                        label=label,
-                        badge=badge,
-                    )
+        land_w = max(w, h)
+        sb_bucket = bucket if is_land else ("wide" if land_w >= 900 else ("medium" if land_w >= 680 else "rail"))
+        sidebar = self._build_sidebar(sb_bucket)
+        sidebar.visible = is_land and (not self.in_pip)
+        self._sidebar_ref = sidebar
+
+        active_dl = self.downloader.active_count()
+        tab_keys = [x[0] for x in NAV_ITEMS]
+        sel_idx = tab_keys.index(self.active_tab) if self.active_tab in tab_keys else 0
+        destinations = []
+        for key, label, ico, sel_ico in NAV_ITEMS:
+            badge = str(active_dl) if key == "downloads" and active_dl > 0 else None
+            destinations.append(
+                ft.NavigationBarDestination(
+                    icon=ico,
+                    selected_icon=sel_ico,
+                    label=label,
+                    badge=badge,
                 )
-            self.page.navigation_bar = ft.NavigationBar(
-                selected_index=sel_idx,
-                bgcolor=BG_ELEV,
-                indicator_color=ACCENT_SOFT,
-                height=62,
-                destinations=destinations,
-                on_change=lambda e: self._select_tab(NAV_ITEMS[e.control.selected_index][0]),
             )
-            self._root_holder.content = ft.SafeArea(
-                expand=True,
-                avoid_intrusions_bottom=False,
-                content=main_body,
-            )
+        self.page.navigation_bar = ft.NavigationBar(
+            selected_index=sel_idx,
+            bgcolor=BG_ELEV,
+            indicator_color=ACCENT_SOFT,
+            height=62,
+            visible=(not is_land) and (not self.in_pip),
+            destinations=destinations,
+            on_change=lambda e: self._select_tab(NAV_ITEMS[e.control.selected_index][0]),
+        )
+
+        shell = ft.Row(
+            expand=True,
+            spacing=0,
+            vertical_alignment=ft.CrossAxisAlignment.STRETCH,
+            controls=[
+                sidebar,
+                ft.Container(
+                    expand=True,
+                    bgcolor=BG,
+                    content=main_body,
+                ),
+            ],
+        )
+        safe_area = ft.SafeArea(
+            expand=True,
+            avoid_intrusions_bottom=is_land,
+            content=shell,
+        )
+        self._safe_area_ref = safe_area
+        self._root_holder.bgcolor = BG
+        self._root_holder.content = safe_area
 
         try:
             self.page.update()
@@ -719,14 +874,14 @@ class TitleDownloaderApp:
                     spacing=2,
                     horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                     controls=[
-                        ft.Icon(sel_ico if is_act else ico, size=20, color="#c7d2fe" if is_act else TEXT_DIM),
+                        ft.Icon(sel_ico if is_act else ico, size=20, color=ACCENT_TEXT if is_act else TEXT_DIM),
                         badge_ctl if key == "downloads" else ft.Container(height=0),
                     ],
                 )
             else:
                 row_items = [
-                    ft.Icon(sel_ico if is_act else ico, size=18, color="#c7d2fe" if is_act else TEXT_DIM),
-                    ft.Text(label, size=13, weight=ft.FontWeight.W_600 if is_act else ft.FontWeight.W_500, color="#c7d2fe" if is_act else TEXT_DIM, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                    ft.Icon(sel_ico if is_act else ico, size=18, color=ACCENT_TEXT if is_act else TEXT_DIM),
+                    ft.Text(label, size=13, weight=ft.FontWeight.W_600 if is_act else ft.FontWeight.W_500, color=ACCENT_TEXT if is_act else TEXT_DIM, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                 ]
                 if key == "downloads":
                     row_items.append(badge_ctl)
@@ -803,7 +958,7 @@ class TitleDownloaderApp:
                 ft.IconButton(
                     icon=ft.Icons.TUNE,
                     bgcolor=ACCENT_SOFT if self.filters_open else BG_ELEV,
-                    icon_color="#c7d2fe" if self.filters_open else TEXT_DIM,
+                    icon_color=ACCENT_TEXT if self.filters_open else TEXT_DIM,
                     tooltip="Фильтры",
                     on_click=self._toggle_filters,
                 ),
@@ -929,7 +1084,7 @@ class TitleDownloaderApp:
                         f"Смотреть офлайн ({off_total})",
                         icon=ft.Icons.OFFLINE_PIN,
                         bgcolor=GREEN,
-                        color="#052e16",
+                        color=GREEN_BTN_FG,
                         on_click=self._open_offline_tab,
                     )
                 )
@@ -1095,7 +1250,7 @@ class TitleDownloaderApp:
                     bgcolor="#cc0b0e17",
                     border_radius=6,
                     padding=ft.Padding.symmetric(horizontal=6, vertical=2),
-                    content=ft.Text(f"★ {float(rating):.1f}", size=10, weight=ft.FontWeight.W_700, color=AMBER),
+                    content=ft.Text(f"★ {float(rating):.1f}", size=10, weight=ft.FontWeight.W_700, color="#fbbf24"),
                 )
             )
         if eps:
@@ -1106,7 +1261,7 @@ class TitleDownloaderApp:
                     bgcolor="#cc0b0e17",
                     border_radius=6,
                     padding=ft.Padding.symmetric(horizontal=6, vertical=2),
-                    content=ft.Text(f"{eps} сер.", size=10, weight=ft.FontWeight.W_600, color=TEXT),
+                    content=ft.Text(f"{eps} сер.", size=10, weight=ft.FontWeight.W_600, color="#eef2ff"),
                 )
             )
         if hist and hist.get("episode"):
@@ -1501,11 +1656,11 @@ class TitleDownloaderApp:
         if is_offline:
             header_controls.append(
                 ft.Container(
-                    bgcolor="#14532d",
+                    bgcolor=GREEN_SOFT,
                     border=ft.Border.all(1, GREEN),
                     border_radius=8,
                     padding=ft.Padding.symmetric(horizontal=8, vertical=4),
-                    content=ft.Text("Офлайн", size=11, weight=ft.FontWeight.W_600, color="#bbf7d0"),
+                    content=ft.Text("Офлайн", size=11, weight=ft.FontWeight.W_600, color=GREEN_TEXT),
                 )
             )
         else:
@@ -1521,6 +1676,7 @@ class TitleDownloaderApp:
         header = ft.Row(
             spacing=6,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            visible=not self.in_pip,
             controls=header_controls,
         )
 
@@ -1557,76 +1713,101 @@ class TitleDownloaderApp:
         player_box = self._build_player_box(card, tr, season)
         controls_bar = self._build_player_toolbar(card, tr, season)
         meta_block = self._build_meta_block(card)
-        tr_section = ft.Container(visible=False) if is_offline else self._build_translations_section(card, is_land)
-        ep_section = self._build_episodes_section(card, tr, season, is_land)
+        tr_portrait_slot = ft.Container(
+            visible=(not is_land) and (not is_offline),
+            content=ft.Container() if is_offline else self._build_translations_section(card, False),
+        )
+        ep_portrait_slot = ft.Container(
+            visible=not is_land,
+            content=self._build_episodes_section(card, tr, season, False),
+        )
+        tr_land_slot = ft.Container(
+            visible=not is_offline,
+            content=ft.Container() if is_offline else self._build_translations_section(card, True),
+        )
+        ep_land_slot = ft.Container(
+            content=self._build_episodes_section(card, tr, season, True),
+        )
+        bottom_spacer = ft.Container(height=16, visible=not is_land)
 
-        if is_land:
-            left_below = ft.Column(
-                expand=2,
-                scroll=ft.ScrollMode.AUTO,
-                spacing=10,
-                controls=[controls_bar, meta_block],
-            )
-            left_col = ft.Column(
-                expand=3,
-                spacing=8,
-                controls=[player_box, left_below],
-            )
-            right_controls = [ep_section] if is_offline else [tr_section, ep_section]
-            right_col = ft.Container(
-                expand=2,
-                bgcolor=BG_ELEV,
-                border=ft.Border.all(1, BORDER),
-                border_radius=12,
-                padding=ft.Padding.all(10),
-                content=ft.Column(
-                    expand=True,
-                    scroll=ft.ScrollMode.AUTO,
-                    spacing=12,
-                    controls=right_controls,
-                ),
-            )
-            body = ft.Row(
+        left_below = ft.Column(
+            expand=2 if is_land else 5,
+            scroll=ft.ScrollMode.AUTO,
+            spacing=10 if is_land else 12,
+            visible=not self.in_pip,
+            controls=[controls_bar, tr_portrait_slot, ep_portrait_slot, meta_block, bottom_spacer],
+        )
+        left_col = ft.Column(
+            expand=3,
+            spacing=0 if self.in_pip else 8,
+            controls=[player_box, left_below],
+        )
+        right_col = ft.Container(
+            expand=2,
+            visible=is_land and (not self.in_pip),
+            bgcolor=BG_ELEV,
+            border=ft.Border.all(1, BORDER),
+            border_radius=12,
+            padding=ft.Padding.all(10),
+            content=ft.Column(
                 expand=True,
-                spacing=12,
-                vertical_alignment=ft.CrossAxisAlignment.STRETCH,
-                controls=[left_col, right_col],
-            )
-            outer_col = ft.Column(expand=True, spacing=8, controls=[header, body])
-            detail_pad = ft.Container(expand=True, padding=ft.Padding.all(pad), content=outer_col)
-            self._detail_refs = {
-                "is_land": True,
-                "pad": pad,
-                "detail_pad": detail_pad,
-                "outer_col": outer_col,
-                "body_row": body,
-                "left_col": left_col,
-                "player_box": player_box,
-                "hide_in_pip": [header, left_below, right_col],
-            }
-            return detail_pad
-        else:
-            bottom_spacer = ft.Container(height=16)
-            rest_controls = [controls_bar, ep_section, meta_block, bottom_spacer] if is_offline else [controls_bar, tr_section, ep_section, meta_block, bottom_spacer]
-            rest_scroll = ft.Column(
-                expand=5,
                 scroll=ft.ScrollMode.AUTO,
                 spacing=12,
-                controls=rest_controls,
-            )
-            outer_col = ft.Column(expand=True, spacing=8, controls=[header, player_box, rest_scroll])
-            detail_pad = ft.Container(expand=True, padding=ft.Padding.all(pad), content=outer_col)
-            self._detail_refs = {
-                "is_land": False,
-                "pad": pad,
-                "detail_pad": detail_pad,
-                "outer_col": outer_col,
-                "body_row": None,
-                "left_col": None,
-                "player_box": player_box,
-                "hide_in_pip": [header, rest_scroll],
-            }
-            return detail_pad
+                controls=[tr_land_slot, ep_land_slot],
+            ),
+        )
+        body_row = ft.Row(
+            expand=True,
+            spacing=12 if (is_land and not self.in_pip) else 0,
+            vertical_alignment=ft.CrossAxisAlignment.STRETCH,
+            controls=[left_col, right_col],
+        )
+        outer_col = ft.Column(
+            expand=True,
+            spacing=0 if self.in_pip else 8,
+            controls=[header, body_row],
+        )
+        detail_pad = ft.Container(
+            expand=True,
+            padding=ft.Padding.all(0 if self.in_pip else pad),
+            content=outer_col,
+        )
+        self._detail_refs = {
+            "is_offline": is_offline,
+            "detail_pad": detail_pad,
+            "outer_col": outer_col,
+            "header": header,
+            "body_row": body_row,
+            "left_col": left_col,
+            "left_below": left_below,
+            "right_col": right_col,
+            "player_box": player_box,
+            "tr_portrait_slot": tr_portrait_slot,
+            "ep_portrait_slot": ep_portrait_slot,
+            "tr_land_slot": tr_land_slot,
+            "ep_land_slot": ep_land_slot,
+            "bottom_spacer": bottom_spacer,
+        }
+        return detail_pad
+
+    def _refresh_detail_panels(self):
+        refs = self._detail_refs
+        if not refs or not self.current_card:
+            self._rebuild_ui()
+            return
+        card = self.current_card
+        tr = self._current_tr()
+        season = self._current_season()
+        is_offline = bool(card.get("is_offline"))
+        if not is_offline:
+            refs["tr_portrait_slot"].content = self._build_translations_section(card, False)
+            refs["tr_land_slot"].content = self._build_translations_section(card, True)
+        refs["ep_portrait_slot"].content = self._build_episodes_section(card, tr, season, False)
+        refs["ep_land_slot"].content = self._build_episodes_section(card, tr, season, True)
+        try:
+            self.page.update()
+        except Exception:
+            pass
 
     def _build_player_box(self, card: dict, tr: dict, season: dict) -> ft.Container:
         if self.video_control is not None and not self.player_loading:
@@ -1642,7 +1823,7 @@ class TitleDownloaderApp:
                     spacing=8,
                     controls=[
                         ft.Image(src="rem_card.gif", width=88, height=88, fit=ft.BoxFit.CONTAIN, gapless_playback=True),
-                        ft.Text("Загрузка видеопотока...", size=13, color=TEXT_DIM),
+                        ft.Text("Загрузка видеопотока...", size=13, color="#cbd5e1"),
                     ],
                 ),
             )
@@ -1658,7 +1839,7 @@ class TitleDownloaderApp:
                     spacing=8,
                     controls=[
                         ft.Icon(ft.Icons.ERROR_OUTLINE, color=RED, size=34),
-                        ft.Text(self.player_error, size=12, color=TEXT, text_align=ft.TextAlign.CENTER, max_lines=4, overflow=ft.TextOverflow.ELLIPSIS),
+                        ft.Text(self.player_error, size=12, color="#eef2ff", text_align=ft.TextAlign.CENTER, max_lines=4, overflow=ft.TextOverflow.ELLIPSIS),
                         ft.Button(
                             "Повторить",
                             icon=ft.Icons.REFRESH,
@@ -1708,7 +1889,7 @@ class TitleDownloaderApp:
                             ft.Text(
                                 "Нажмите на кнопку или выберите серию",
                                 size=11,
-                                color=TEXT_DIM,
+                                color="#cbd5e1",
                                 text_align=ft.TextAlign.CENTER,
                             ),
                         ],
@@ -1720,8 +1901,8 @@ class TitleDownloaderApp:
         return ft.Container(
             expand=3,
             bgcolor="#000000",
-            border_radius=ft.BorderRadius.all(12),
-            border=ft.Border.all(1, BORDER),
+            border_radius=ft.BorderRadius.all(0 if self.in_pip else 12),
+            border=ft.Border.all(0, "#000000") if self.in_pip else ft.Border.all(1, BORDER),
             clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
             content=inner,
         )
@@ -1797,7 +1978,7 @@ class TitleDownloaderApp:
                         "Скачать MP4",
                         icon=ft.Icons.DOWNLOAD,
                         bgcolor=GREEN,
-                        color="#052e16",
+                        color=GREEN_BTN_FG,
                         on_click=lambda e: self._download_current_ep(),
                     )
                 )
@@ -1807,7 +1988,7 @@ class TitleDownloaderApp:
                         "Скачать MP4",
                         icon=ft.Icons.DOWNLOAD,
                         bgcolor=GREEN,
-                        color="#052e16",
+                        color=GREEN_BTN_FG,
                         on_click=lambda e: self._enqueue_episodes([{"season": 0, "episode": 1, "url": tr["link"]}]),
                     )
                 )
@@ -1833,11 +2014,11 @@ class TitleDownloaderApp:
         if card.get("year"):
             chips.append(self._meta_chip(str(card["year"]), BG_CARD, TEXT))
         if card.get("rating_shiki"):
-            chips.append(self._meta_chip(f"★ {float(card['rating_shiki']):.2f}", "#2e2412", AMBER))
+            chips.append(self._meta_chip(f"★ {float(card['rating_shiki']):.2f}", AMBER_SOFT, AMBER))
         elif card.get("rating_kp"):
-            chips.append(self._meta_chip(f"★ {float(card['rating_kp']):.1f}", "#2e2412", AMBER))
+            chips.append(self._meta_chip(f"★ {float(card['rating_kp']):.1f}", AMBER_SOFT, AMBER))
         elif card.get("rating_imdb"):
-            chips.append(self._meta_chip(f"★ {float(card['rating_imdb']):.1f}", "#2e2412", AMBER))
+            chips.append(self._meta_chip(f"★ {float(card['rating_imdb']):.1f}", AMBER_SOFT, AMBER))
         if card.get("quality"):
             chips.append(self._meta_chip(card["quality"], BG_CARD, TEXT_DIM))
         if card.get("status"):
@@ -1938,7 +2119,7 @@ class TitleDownloaderApp:
                             "Скачать MP4",
                             icon=ft.Icons.DOWNLOAD,
                             bgcolor=GREEN,
-                            color="#052e16",
+                            color=GREEN_BTN_FG,
                             on_click=lambda e: self._enqueue_episodes([{"season": 0, "episode": 1, "url": tr["link"]}]),
                         ),
                         ft.OutlinedButton(
@@ -1963,7 +2144,7 @@ class TitleDownloaderApp:
                         padding=ft.Padding.symmetric(horizontal=10, vertical=5),
                         ink=True,
                         on_click=lambda e, i=idx: self._select_season(i),
-                        content=ft.Text(s.get("title") or f"Сезон {s['season']}", size=12, color="#c7d2fe" if is_sel else TEXT_DIM),
+                        content=ft.Text(s.get("title") or f"Сезон {s['season']}", size=12, color=ACCENT_TEXT if is_sel else TEXT_DIM),
                     )
                 )
             controls.append(ft.Row(wrap=True, spacing=6, run_spacing=6, controls=s_chips))
@@ -1986,7 +2167,7 @@ class TitleDownloaderApp:
                     padding=ft.Padding.symmetric(horizontal=8, vertical=4),
                     ink=True,
                     on_click=self._toggle_select_mode,
-                    content=ft.Text("Режим выбора: ВКЛ" if self.select_mode else "Выбрать для скачивания", size=11, color="#c7d2fe" if self.select_mode else TEXT_DIM),
+                    content=ft.Text("Режим выбора: ВКЛ" if self.select_mode else "Выбрать для скачивания", size=11, color=ACCENT_TEXT if self.select_mode else TEXT_DIM),
                 )
             )
 
@@ -2033,13 +2214,13 @@ class TitleDownloaderApp:
                 brd = ACCENT
                 fg = "#ffffff"
             elif is_selected:
-                bg = "#1e3a5f"
-                brd = "#38bdf8"
-                fg = "#e0f2fe"
+                bg = SEL_BG
+                brd = SEL_BORDER
+                fg = SEL_TEXT
             elif has_progress:
-                bg = "#132920"
+                bg = GREEN_SOFT
                 brd = GREEN
-                fg = "#bbf7d0"
+                fg = GREEN_TEXT
             else:
                 bg = BG_CARD
                 brd = BORDER
@@ -2080,7 +2261,7 @@ class TitleDownloaderApp:
                     f"Скачать выбранные ({len(self.selected_eps)})" if self.selected_eps else "Скачать сезон",
                     icon=ft.Icons.DOWNLOAD,
                     bgcolor=GREEN,
-                    color="#052e16",
+                    color=GREEN_BTN_FG,
                     on_click=self._download_selected_or_season,
                 ),
                 ft.OutlinedButton(
@@ -2094,7 +2275,7 @@ class TitleDownloaderApp:
 
     def _toggle_all_translations(self, e):
         self.show_all_translations = not self.show_all_translations
-        self._rebuild_ui()
+        self._refresh_detail_panels()
 
     def _select_translation(self, idx: int):
         if idx == self.current_tr_idx:
@@ -2107,7 +2288,7 @@ class TitleDownloaderApp:
             self.range_from_val = str(cur_s["episodes"][0]["episode"])
             self.range_to_val = str(cur_s["episodes"][-1]["episode"])
             self.client.prefetch_video(cur_s["episodes"][0]["url"])
-        self._rebuild_ui()
+        self._refresh_detail_panels()
 
     def _select_season(self, idx: int):
         if idx == self.current_season_idx:
@@ -2118,13 +2299,13 @@ class TitleDownloaderApp:
         if cur_s and cur_s.get("episodes"):
             self.range_from_val = str(cur_s["episodes"][0]["episode"])
             self.range_to_val = str(cur_s["episodes"][-1]["episode"])
-        self._rebuild_ui()
+        self._refresh_detail_panels()
 
     def _toggle_select_mode(self, e):
         self.select_mode = not self.select_mode
         if not self.select_mode:
             self.selected_eps.clear()
-        self._rebuild_ui()
+        self._refresh_detail_panels()
 
     def _select_range(self, e):
         season = self._current_season()
@@ -2141,7 +2322,7 @@ class TitleDownloaderApp:
         for ep in season["episodes"]:
             if a <= ep["episode"] <= b:
                 self.selected_eps.add(f"{season['season']}:{ep['episode']}")
-        self._rebuild_ui()
+        self._refresh_detail_panels()
 
     def _select_all_eps(self, e):
         season = self._current_season()
@@ -2149,11 +2330,11 @@ class TitleDownloaderApp:
             return
         for ep in season["episodes"]:
             self.selected_eps.add(f"{season['season']}:{ep['episode']}")
-        self._rebuild_ui()
+        self._refresh_detail_panels()
 
     def _clear_selected_eps(self, e):
         self.selected_eps.clear()
-        self._rebuild_ui()
+        self._refresh_detail_panels()
 
     def _on_episode_tap(self, s_num: int, ep_obj: dict):
         key = f"{s_num}:{ep_obj['episode']}"
@@ -2162,7 +2343,7 @@ class TitleDownloaderApp:
                 self.selected_eps.remove(key)
             else:
                 self.selected_eps.add(key)
-            self._rebuild_ui()
+            self._refresh_detail_panels()
             return
         seek = self._saved_ep_time(self.current_card, s_num, ep_obj["episode"])
         self.page.run_task(self._play_episode, s_num, ep_obj["episode"], ep_obj["url"], seek)
@@ -2322,18 +2503,14 @@ class TitleDownloaderApp:
         self.page.run_task(self._post_fullscreen_check, seq_id)
 
     async def _post_fullscreen_check(self, seq_id: int):
-        await asyncio.sleep(1.45)
+        await asyncio.sleep(1.1)
         if seq_id != self.play_seq or self.in_fullscreen or self.in_pip or not self.alive:
             return
+        if self.in_detail and self._detail_refs and not self.detail_loading:
+            self._sync_detail_layout()
+            return
         is_land, bucket, w, h = self._layout_mode()
-        prev_is_land = self._last_layout_bucket[0] if self._last_layout_bucket else is_land
-        if is_land != prev_is_land:
-            if self.video_control is not None and self.last_pos_sec > 2:
-                self.pending_seek_sec = self.last_pos_sec
-                self.video_started_at = time.monotonic()
-            self._rebuild_ui()
-        else:
-            self._last_layout_bucket = (is_land, bucket, int(w // 80), int(h // 80))
+        self._last_layout_bucket = (is_land, bucket, int(w // 80), int(h // 80))
 
     async def _apply_pending_seek(self, seq_id: int):
         if seq_id != self.play_seq or self.video_control is None or self.pending_seek_sec <= 3:
@@ -2441,36 +2618,49 @@ class TitleDownloaderApp:
             except Exception:
                 self.page.update()
 
-    def _apply_pip_visual(self, active: bool):
+    def _sync_detail_layout(self):
         refs = self._detail_refs
         if not refs:
             return
+        is_land, bucket, w, h = self._layout_mode()
+        active_pip = self.in_pip
+        is_offline = refs.get("is_offline", False)
+        pad = 12 if is_land else 10
+
         if self._sidebar_ref is not None:
-            self._sidebar_ref.visible = not active
+            self._sidebar_ref.visible = is_land and (not active_pip)
+            if is_land and self._sidebar_ref.width != 68:
+                self._sidebar_ref.width = 216 if bucket == "wide" else 174
         if self.page.navigation_bar is not None:
-            self.page.navigation_bar.visible = not active
-        for ctl in refs.get("hide_in_pip") or []:
-            ctl.visible = not active
-        detail_pad = refs.get("detail_pad")
-        if detail_pad is not None:
-            detail_pad.padding = ft.Padding.all(0 if active else refs.get("pad", 10))
-        outer_col = refs.get("outer_col")
-        if outer_col is not None:
-            outer_col.spacing = 0 if active else 8
-        body_row = refs.get("body_row")
-        if body_row is not None:
-            body_row.spacing = 0 if active else 12
-        left_col = refs.get("left_col")
-        if left_col is not None:
-            left_col.spacing = 0 if active else 8
-        pbox = refs.get("player_box")
-        if pbox is not None:
-            pbox.border_radius = ft.BorderRadius.all(0 if active else 12)
-            pbox.border = ft.Border.all(0, "#000000") if active else ft.Border.all(1, BORDER)
+            self.page.navigation_bar.visible = (not is_land) and (not active_pip)
+        if self._safe_area_ref is not None:
+            self._safe_area_ref.avoid_intrusions_bottom = is_land
+
+        refs["header"].visible = not active_pip
+        refs["left_below"].visible = not active_pip
+        refs["left_below"].expand = 2 if is_land else 5
+        refs["left_below"].spacing = 10 if is_land else 12
+        refs["tr_portrait_slot"].visible = (not is_land) and (not is_offline)
+        refs["ep_portrait_slot"].visible = not is_land
+        refs["bottom_spacer"].visible = not is_land
+        refs["right_col"].visible = is_land and (not active_pip)
+
+        refs["detail_pad"].padding = ft.Padding.all(0 if active_pip else pad)
+        refs["outer_col"].spacing = 0 if active_pip else 8
+        refs["body_row"].spacing = 12 if (is_land and not active_pip) else 0
+        refs["left_col"].spacing = 0 if active_pip else 8
+        pbox = refs["player_box"]
+        pbox.border_radius = ft.BorderRadius.all(0 if active_pip else 12)
+        pbox.border = ft.Border.all(0, "#000000") if active_pip else ft.Border.all(1, BORDER)
+
+        self._last_layout_bucket = (is_land, bucket, int(w // 80), int(h // 80))
         try:
             self.page.update()
         except Exception:
             pass
+
+    def _apply_pip_visual(self, active: bool):
+        self._sync_detail_layout()
 
     async def _enter_pip(self):
         if self.video_control is None or self.in_pip:
@@ -2484,12 +2674,12 @@ class TitleDownloaderApp:
                 pass
             await asyncio.sleep(0.25)
         self.in_pip = True
-        self._apply_pip_visual(True)
+        self._sync_detail_layout()
         await asyncio.sleep(0.08)
         entered = await self.pip_service.enter_pip(16, 9)
         if not entered:
             self.in_pip = False
-            self._apply_pip_visual(False)
+            self._sync_detail_layout()
             if is_android_env():
                 self._toast("Включите «Картинка в картинке» для TitleDownloader в настройках Android", "#7f1d1d")
             else:
@@ -2500,12 +2690,12 @@ class TitleDownloaderApp:
         if active:
             if not self.in_pip:
                 self.in_pip = True
-                self._apply_pip_visual(True)
+                self._sync_detail_layout()
         else:
             if self.in_pip:
                 self.in_pip = False
-                self._suppress_resize_until = time.monotonic() + 1.5
-                self._apply_pip_visual(False)
+                self._suppress_resize_until = time.monotonic() + 1.2
+                self._sync_detail_layout()
                 self.page.run_task(self._post_fullscreen_check, self.play_seq)
 
     async def _step_episode(self, delta: int):
@@ -2576,7 +2766,16 @@ class TitleDownloaderApp:
         if not self.current_card:
             return
         res = self.storage.toggle_bookmark(self.current_card)
-        self._toast("Добавлено в закладки" if res["saved"] else "Удалено из закладок")
+        saved = bool(res["saved"])
+        self._toast("Добавлено в закладки" if saved else "Удалено из закладок")
+        if isinstance(e.control, ft.IconButton):
+            e.control.icon = ft.Icons.BOOKMARK if saved else ft.Icons.BOOKMARK_BORDER
+            e.control.icon_color = AMBER if saved else TEXT_DIM
+            try:
+                e.control.update()
+                return
+            except Exception:
+                pass
         self._rebuild_ui()
 
     def _enqueue_episodes(self, eps: list):
@@ -3470,7 +3669,8 @@ class TitleDownloaderApp:
             content=ft.Column(
                 spacing=10,
                 controls=[
-                    ft.Text("Загрузки и воспроизведение", size=15, weight=ft.FontWeight.W_700, color=TEXT),
+                    ft.Text("Оформление, загрузки и воспроизведение", size=15, weight=ft.FontWeight.W_700, color=TEXT),
+                    self.set_theme,
                     ft.Row(
                         spacing=6,
                         controls=[
@@ -3498,6 +3698,7 @@ class TitleDownloaderApp:
             expand=is_land and w >= 900,
             content=ft.Column(
                 spacing=10,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                 controls=[
                     ft.Text("Сеть и подключение", size=15, weight=ft.FontWeight.W_700, color=TEXT),
                     ft.Row(wrap=True, spacing=8, run_spacing=8, controls=[self.set_net_mode, self.set_mirror]),
@@ -3584,9 +3785,13 @@ class TitleDownloaderApp:
             "proxy_url": (self.set_proxy.value or "").strip(),
             "preferred_mirror": self.set_mirror.value or "auto",
             "api_token": (self.set_token.value or "").strip(),
+            "theme_mode": "light" if self.set_theme.value == "light" else "dark",
         }
+        self.theme_mode = patch["theme_mode"]
+        apply_theme_palette(self.theme_mode)
         self.storage.update_settings(patch)
         self.client.clear_caches()
+        self._apply_theme_to_page()
         self._toast("Настройки сохранены", "#14532d")
 
     async def _run_diagnostics(self):
