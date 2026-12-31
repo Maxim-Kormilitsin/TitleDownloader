@@ -304,6 +304,10 @@ class TitleDownloaderApp:
         self.last_history_save_ts = 0.0
         self.video_control = None
         self.play_seq = 0
+        self.video_widget_id = 0
+        self._ep_switching = False
+        self._playlist_swapped_at = 0.0
+        self._dur_sync_seq = -1
         self.detail_load_seq = 0
         self._detail_refs = {}
         self._sidebar_ref = None
@@ -1545,13 +1549,22 @@ class TitleDownloaderApp:
         h = self._find_history_for_card(card)
         if not h:
             return 0
+        t = 0
+        dur = 0
         prog = h.get("episodes_progress")
         key = f"{int(season or 0)}:{int(episode or 1)}"
         if isinstance(prog, dict) and key in prog:
-            return int((prog[key] or {}).get("time") or 0)
-        if int(h.get("season") or 0) == int(season or 0) and int(h.get("episode") or 1) == int(episode or 1):
-            return int(h.get("time") or 0)
-        return 0
+            rec = prog[key] or {}
+            t = int(rec.get("time") or 0)
+            dur = int(rec.get("duration") or 0)
+        elif int(h.get("season") or 0) == int(season or 0) and int(h.get("episode") or 1) == int(episode or 1):
+            t = int(h.get("time") or 0)
+            dur = int(h.get("duration") or 0)
+        if t <= 5:
+            return 0
+        if dur > 30 and t >= max(dur - 30, int(dur * 0.96)):
+            return 0
+        return t
 
     def _current_tr(self):
         if not self.current_card:
@@ -1767,7 +1780,7 @@ class TitleDownloaderApp:
             )
 
         player_box = self._build_player_box(card, tr, season)
-        controls_bar = self._build_player_toolbar(card, tr, season)
+        controls_bar_slot = ft.Container(content=self._build_player_toolbar(card, tr, season))
         meta_block = self._build_meta_block(card)
         tr_portrait_slot = ft.Container(
             visible=(not is_land) and (not is_offline),
@@ -1791,7 +1804,7 @@ class TitleDownloaderApp:
             scroll=ft.ScrollMode.AUTO,
             spacing=10 if is_land else 12,
             visible=not self.in_pip,
-            controls=[controls_bar, tr_portrait_slot, ep_portrait_slot, meta_block, bottom_spacer],
+            controls=[controls_bar_slot, tr_portrait_slot, ep_portrait_slot, meta_block, bottom_spacer],
         )
         left_col = ft.Column(
             expand=3,
@@ -1838,6 +1851,7 @@ class TitleDownloaderApp:
             "left_below": left_below,
             "right_col": right_col,
             "player_box": player_box,
+            "controls_bar_slot": controls_bar_slot,
             "tr_portrait_slot": tr_portrait_slot,
             "ep_portrait_slot": ep_portrait_slot,
             "tr_land_slot": tr_land_slot,
@@ -1846,7 +1860,7 @@ class TitleDownloaderApp:
         }
         return detail_pad
 
-    def _refresh_detail_panels(self):
+    def _refresh_detail_panels(self, include_player_box: bool = False):
         refs = self._detail_refs
         if not refs or not self.current_card:
             self._rebuild_ui()
@@ -1855,6 +1869,10 @@ class TitleDownloaderApp:
         tr = self._current_tr()
         season = self._current_season()
         is_offline = bool(card.get("is_offline"))
+        if include_player_box and refs.get("player_box") is not None:
+            refs["player_box"].content = self._build_player_inner(card, tr, season)
+        if refs.get("controls_bar_slot") is not None:
+            refs["controls_bar_slot"].content = self._build_player_toolbar(card, tr, season)
         if not is_offline:
             refs["tr_portrait_slot"].content = self._build_translations_section(card, False)
             refs["tr_land_slot"].content = self._build_translations_section(card, True)
@@ -1865,11 +1883,11 @@ class TitleDownloaderApp:
         except Exception:
             pass
 
-    def _build_player_box(self, card: dict, tr: dict, season: dict) -> ft.Container:
+    def _build_player_inner(self, card: dict, tr: dict, season: dict) -> ft.Control:
         if self.video_control is not None and not self.player_loading:
-            inner = self.video_control
-        elif self.player_loading:
-            inner = ft.Container(
+            return self.video_control
+        if self.player_loading:
+            return ft.Container(
                 expand=True,
                 bgcolor="#06080f",
                 alignment=ft.Alignment.CENTER,
@@ -1883,8 +1901,8 @@ class TitleDownloaderApp:
                     ],
                 ),
             )
-        elif self.player_error:
-            inner = ft.Container(
+        if self.player_error:
+            return ft.Container(
                 expand=True,
                 bgcolor="#0a0d16",
                 alignment=ft.Alignment.CENTER,
@@ -1906,61 +1924,61 @@ class TitleDownloaderApp:
                     ],
                 ),
             )
-        else:
-            saved_hist = self._find_history_for_card(card)
-            btn_lbl = "Смотреть"
-            if saved_hist and saved_hist.get("episode"):
-                t_sec = self._saved_ep_time(card, saved_hist.get("season", 0), saved_hist.get("episode", 1))
-                if t_sec > 5:
-                    btn_lbl = f"Продолжить (E{saved_hist['episode']} · {format_time(t_sec)})"
-                else:
-                    btn_lbl = f"Смотреть (E{saved_hist['episode']})"
-            elif season and season.get("episodes"):
-                btn_lbl = f"Смотреть (E{season['episodes'][0]['episode']})"
-            poster_bg = self.poster_cache.get_cached(_card_key(card)) or card.get("poster") or ""
-            bg_layers = []
-            if poster_bg:
-                bg_layers.append(
-                    ft.Image(
-                        src=poster_bg,
-                        fit=ft.BoxFit.COVER,
-                        opacity=0.28,
-                    )
-                )
+        saved_hist = self._find_history_for_card(card)
+        btn_lbl = "Смотреть"
+        if saved_hist and saved_hist.get("episode"):
+            t_sec = self._saved_ep_time(card, saved_hist.get("season", 0), saved_hist.get("episode", 1))
+            if t_sec > 5:
+                btn_lbl = f"Продолжить (E{saved_hist['episode']} · {format_time(t_sec)})"
+            else:
+                btn_lbl = f"Смотреть (E{saved_hist['episode']})"
+        elif season and season.get("episodes"):
+            btn_lbl = f"Смотреть (E{season['episodes'][0]['episode']})"
+        poster_bg = self.poster_cache.get_cached(_card_key(card)) or card.get("poster") or ""
+        bg_layers = []
+        if poster_bg:
             bg_layers.append(
-                ft.Container(
-                    alignment=ft.Alignment.CENTER,
-                    content=ft.Column(
-                        alignment=ft.MainAxisAlignment.CENTER,
-                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                        spacing=10,
-                        controls=[
-                            ft.Button(
-                                btn_lbl,
-                                icon=ft.Icons.PLAY_ARROW_ROUNDED,
-                                bgcolor=ACCENT,
-                                color="#ffffff",
-                                on_click=lambda e: self.page.run_task(self._play_default_or_resume),
-                            ),
-                            ft.Text(
-                                "Нажмите на кнопку или выберите серию",
-                                size=11,
-                                color="#cbd5e1",
-                                text_align=ft.TextAlign.CENTER,
-                            ),
-                        ],
-                    ),
+                ft.Image(
+                    src=poster_bg,
+                    fit=ft.BoxFit.COVER,
+                    opacity=0.28,
                 )
             )
-            inner = ft.Stack(expand=True, fit=ft.StackFit.EXPAND, controls=bg_layers)
+        bg_layers.append(
+            ft.Container(
+                alignment=ft.Alignment.CENTER,
+                content=ft.Column(
+                    alignment=ft.MainAxisAlignment.CENTER,
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    spacing=10,
+                    controls=[
+                        ft.Button(
+                            btn_lbl,
+                            icon=ft.Icons.PLAY_ARROW_ROUNDED,
+                            bgcolor=ACCENT,
+                            color="#ffffff",
+                            on_click=lambda e: self.page.run_task(self._play_default_or_resume),
+                        ),
+                        ft.Text(
+                            "Нажмите на кнопку или выберите серию",
+                            size=11,
+                            color="#cbd5e1",
+                            text_align=ft.TextAlign.CENTER,
+                        ),
+                    ],
+                ),
+            )
+        )
+        return ft.Stack(expand=True, fit=ft.StackFit.EXPAND, controls=bg_layers)
 
+    def _build_player_box(self, card: dict, tr: dict, season: dict) -> ft.Container:
         return ft.Container(
             expand=3,
             bgcolor="#000000",
             border_radius=ft.BorderRadius.all(0 if self.in_pip else 12),
             border=ft.Border.all(0, "#000000") if self.in_pip else ft.Border.all(1, BORDER),
             clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
-            content=inner,
+            content=self._build_player_inner(card, tr, season),
         )
 
     def _build_player_toolbar(self, card: dict, tr: dict, season: dict) -> ft.Control:
@@ -2336,15 +2354,41 @@ class TitleDownloaderApp:
     def _select_translation(self, idx: int):
         if idx == self.current_tr_idx:
             return
+        was_ep = dict(self.current_ep) if self.current_ep else None
+        keep_time = self.last_pos_sec if self.last_pos_sec > 2 else self.pending_seek_sec
+        if self.last_dur_sec > 30 and keep_time >= max(self.last_dur_sec - 30, int(self.last_dur_sec * 0.96)):
+            keep_time = 0
         self.current_tr_idx = idx
         self.current_season_idx = 0
         self.selected_eps.clear()
+        tr = self._current_tr()
+        if tr and was_ep and (tr.get("seasons") or []):
+            for si, s in enumerate(tr["seasons"]):
+                if s["season"] == was_ep["season"]:
+                    self.current_season_idx = si
+                    break
         cur_s = self._current_season()
         if cur_s and cur_s.get("episodes"):
             self.range_from_val = str(cur_s["episodes"][0]["episode"])
             self.range_to_val = str(cur_s["episodes"][-1]["episode"])
-            self.client.prefetch_video(cur_s["episodes"][0]["url"])
         self._refresh_detail_panels()
+
+        if was_ep and tr:
+            if cur_s and cur_s.get("episodes"):
+                eps = cur_s["episodes"]
+                same_ep = next((x for x in eps if x["episode"] == was_ep["episode"]), None)
+                if same_ep:
+                    self.page.run_task(self._play_episode, cur_s["season"], same_ep["episode"], same_ep["url"], keep_time, False, False)
+                else:
+                    fallback = eps[0]
+                    self._toast(f"В этой озвучке нет серии {was_ep['episode']} — открыта серия {fallback['episode']}")
+                    self.page.run_task(self._play_episode, cur_s["season"], fallback["episode"], fallback["url"], 0, False, False)
+            elif tr.get("link"):
+                self.page.run_task(self._play_episode, 0, 1, tr["link"], keep_time, False, False)
+        elif cur_s and cur_s.get("episodes"):
+            self.client.prefetch_video(cur_s["episodes"][0]["url"])
+        elif tr and tr.get("link"):
+            self.client.prefetch_video(tr["link"])
 
     def _select_season(self, idx: int):
         if idx == self.current_season_idx:
@@ -2437,19 +2481,55 @@ class TitleDownloaderApp:
         else:
             await self._play_default_or_resume()
 
-    async def _play_episode(self, season: int, episode: int, embed_url: str, seek_sec: int = 0, force_refresh: bool = False):
-        await self._cleanup_player(save_progress=True)
+    async def _play_episode(
+        self,
+        season: int,
+        episode: int,
+        embed_url: str,
+        seek_sec: int = 0,
+        force_refresh: bool = False,
+        save_prev: bool = True,
+    ):
+        reuse_player = (
+            self.video_control is not None
+            and not force_refresh
+            and bool(self._detail_refs)
+        )
+        if reuse_player:
+            if save_prev and self.current_card and self.current_ep:
+                self._save_current_history()
+            self._ep_switching = True
+            try:
+                await self.video_control.pause()
+            except Exception:
+                pass
+        else:
+            await self._cleanup_player(save_progress=save_prev)
+
         self.play_seq += 1
         my_seq = self.play_seq
         self.current_ep = {"season": season, "episode": episode, "url": embed_url}
         self.pending_seek_sec = int(seek_sec or 0)
         self.last_pos_sec = 0
         self.last_dur_sec = 0
-        self.player_loading = True
+        self._dur_sync_seq = -1
+        self.video_started_at = time.monotonic()
         self.player_error = ""
         self.current_qualities = []
         self.current_stream_url = ""
-        self._rebuild_ui()
+
+        if reuse_player:
+            tr = self._current_tr()
+            tr_name = tr.get("translation_title", "") if tr else ""
+            ep_tag = f"S{season:02d}E{episode:02d}" if season else f"E{episode:02d}"
+            self.player_info_text = f"Загрузка: {tr_name} · {ep_tag}..." if tr_name else f"Загрузка: {ep_tag}..."
+            self._refresh_detail_panels(include_player_box=False)
+        else:
+            self.player_loading = True
+            if self._detail_refs:
+                self._refresh_detail_panels(include_player_box=True)
+            else:
+                self._rebuild_ui()
 
         try:
             is_offline = bool(self.current_card and self.current_card.get("is_offline")) or os.path.exists(embed_url)
@@ -2463,7 +2543,8 @@ class TitleDownloaderApp:
                 q_part = f" · {ep_meta['quality']}" if (ep_meta and ep_meta.get("quality")) else ""
                 resume_note = f" · с {format_time(self.pending_seek_sec)}" if self.pending_seek_sec > 5 else ""
                 self.player_info_text = f"Офлайн · {ep_tag}{q_part}{resume_note}"
-                self._mount_video_widget(embed_url, my_seq)
+                self.player_loading = False
+                self._mount_or_swap_video(embed_url, force_recreate=not reuse_player)
                 self._save_current_history(force_time=self.pending_seek_sec)
             else:
                 info = await self.client.extract_video_links(embed_url, force_refresh=force_refresh)
@@ -2481,18 +2562,28 @@ class TitleDownloaderApp:
                 ep_tag = f"S{season:02d}E{episode:02d}" if season else f"E{episode:02d}"
                 resume_note = f" · с {format_time(self.pending_seek_sec)}" if self.pending_seek_sec > 5 else ""
                 self.player_info_text = f"{tr_name} · {ep_tag} · {chosen['label']}{resume_note}"
-                self._mount_video_widget(chosen["url"], my_seq)
+                self.player_loading = False
+                self._mount_or_swap_video(chosen["url"], force_recreate=not reuse_player)
                 self._save_current_history(force_time=self.pending_seek_sec)
                 self._prefetch_next_episode()
         except Exception as e:
             if my_seq != self.play_seq:
                 return
+            self._ep_switching = False
+            self.player_loading = False
             self.player_error = str(e)
             self._toast(str(e), "#7f1d1d")
-        finally:
-            if my_seq == self.play_seq:
-                self.player_loading = False
-                self._rebuild_ui()
+            if reuse_player and not self.in_fullscreen and not self.in_pip:
+                await self._cleanup_player(save_progress=False)
+                if self._detail_refs:
+                    self._refresh_detail_panels(include_player_box=True)
+                else:
+                    self._rebuild_ui()
+            elif not reuse_player:
+                if self._detail_refs:
+                    self._refresh_detail_panels(include_player_box=True)
+                else:
+                    self._rebuild_ui()
 
     def _make_video_controls(self):
         return fv.MaterialVideoControls(
@@ -2511,7 +2602,34 @@ class TitleDownloaderApp:
             seek_bar_thumb_color="#818cf8",
         )
 
-    def _mount_video_widget(self, media_url: str, seq_id: int):
+    def _mount_or_swap_video(self, media_url: str, force_recreate: bool = False):
+        is_local = os.path.exists(media_url)
+        headers = None if is_local else {"User-Agent": USER_AGENT}
+        self.video_started_at = time.monotonic()
+        self._playlist_swapped_at = self.video_started_at
+        self._ep_switching = True
+        self.last_pos_sec = 0
+        self.last_dur_sec = 0
+        self._dur_sync_seq = -1
+
+        if self.video_control is not None and not force_recreate:
+            self.video_control.playlist = [fv.VideoMedia(media_url, http_headers=headers)]
+            self.video_control.playback_rate = self.current_speed
+            try:
+                self.video_control.update()
+            except Exception:
+                pass
+            if self._detail_refs:
+                self._refresh_detail_panels(include_player_box=False)
+            return
+
+        self._mount_video_widget(media_url)
+        if self._detail_refs:
+            self._refresh_detail_panels(include_player_box=True)
+        else:
+            self._rebuild_ui()
+
+    def _mount_video_widget(self, media_url: str, seq_id: int = 0):
         is_local = os.path.exists(media_url)
         settings = self.storage.get_settings()
         mpv_props = {}
@@ -2523,7 +2641,11 @@ class TitleDownloaderApp:
         )
         headers = None if is_local else {"User-Agent": USER_AGENT}
         self.video_started_at = time.monotonic()
+        self._playlist_swapped_at = self.video_started_at
+        self._ep_switching = False
         self.in_fullscreen = False
+        self.video_widget_id += 1
+        wid = self.video_widget_id
         self.video_control = fv.Video(
             playlist=[fv.VideoMedia(media_url, http_headers=headers)],
             title="TitleDownloader",
@@ -2537,30 +2659,38 @@ class TitleDownloaderApp:
             configuration=cfg,
             controls=self._make_video_controls(),
             expand=True,
-            on_load=lambda e, s=seq_id: self.page.run_task(self._on_video_loaded, s),
-            on_enter_fullscreen=lambda e, s=seq_id: self._on_enter_fullscreen(s),
-            on_exit_fullscreen=lambda e, s=seq_id: self._on_exit_fullscreen(s),
-            on_position_change=lambda e, s=seq_id: self._on_video_pos(e, s),
-            on_duration_change=lambda e, s=seq_id: self._on_video_dur(e, s),
-            on_complete=lambda e, s=seq_id: self.page.run_task(self._on_video_complete, e, s),
-            on_error=lambda e, s=seq_id: self._on_video_error(e, s),
+            on_load=lambda e, w=wid: self.page.run_task(self._on_video_loaded, w),
+            on_enter_fullscreen=lambda e, w=wid: self._on_enter_fullscreen(w),
+            on_exit_fullscreen=lambda e, w=wid: self._on_exit_fullscreen(w),
+            on_position_change=lambda e, w=wid: self._on_video_pos(e, w),
+            on_duration_change=lambda e, w=wid: self._on_video_dur(e, w),
+            on_complete=lambda e, w=wid: self.page.run_task(self._on_video_complete, e, w),
+            on_error=lambda e, w=wid: self._on_video_error(e, w),
         )
 
-    def _on_enter_fullscreen(self, seq_id: int):
-        if seq_id != self.play_seq:
+    @staticmethod
+    def _parse_duration_sec(val) -> int:
+        if isinstance(val, ft.Duration):
+            return int(val.in_seconds)
+        if isinstance(val, (int, float)):
+            return int(val / 1000) if val > 100000 else int(val)
+        return 0
+
+    def _on_enter_fullscreen(self, wid: int):
+        if wid != self.video_widget_id:
             return
         self.in_fullscreen = True
 
-    def _on_exit_fullscreen(self, seq_id: int):
-        if seq_id != self.play_seq:
+    def _on_exit_fullscreen(self, wid: int):
+        if wid != self.video_widget_id:
             return
         self.in_fullscreen = False
         self._suppress_resize_until = time.monotonic() + 1.4
-        self.page.run_task(self._post_fullscreen_check, seq_id)
+        self.page.run_task(self._post_fullscreen_check, wid)
 
-    async def _post_fullscreen_check(self, seq_id: int):
+    async def _post_fullscreen_check(self, wid: int):
         await asyncio.sleep(1.1)
-        if seq_id != self.play_seq or self.in_fullscreen or self.in_pip or not self.alive:
+        if wid != self.video_widget_id or self.in_fullscreen or self.in_pip or not self.alive:
             return
         if self.in_detail and self._detail_refs and not self.detail_loading:
             self._sync_detail_layout()
@@ -2568,65 +2698,103 @@ class TitleDownloaderApp:
         is_land, bucket, w, h = self._layout_mode()
         self._last_layout_bucket = (is_land, bucket, int(w // 80), int(h // 80))
 
-    async def _apply_pending_seek(self, seq_id: int):
-        if seq_id != self.play_seq or self.video_control is None or self.pending_seek_sec <= 3:
+    async def _sync_video_duration(self, wid: int, ep_seq: int):
+        if wid != self.video_widget_id or ep_seq != self.play_seq or self.video_control is None:
             return
+        try:
+            d = await self.video_control.get_duration()
+            sec = self._parse_duration_sec(d)
+            if wid == self.video_widget_id and ep_seq == self.play_seq and sec > 0:
+                self.last_dur_sec = sec
+                if self.pending_seek_sec > 3:
+                    await self._apply_pending_seek(wid, ep_seq)
+        except Exception:
+            pass
+
+    async def _apply_pending_seek(self, wid: int, ep_seq: int = 0):
+        if wid != self.video_widget_id or self.video_control is None or self.pending_seek_sec <= 3:
+            return
+        if ep_seq and ep_seq != self.play_seq:
+            return
+        cur_seq = self.play_seq
         target = self.pending_seek_sec
         self.pending_seek_sec = 0
         try:
+            if self.last_dur_sec <= 0:
+                d = await self.video_control.get_duration()
+                sec = self._parse_duration_sec(d)
+                if wid == self.video_widget_id and cur_seq == self.play_seq and sec > 0:
+                    self.last_dur_sec = sec
+            if self.last_dur_sec > 30 and target >= max(self.last_dur_sec - 30, int(self.last_dur_sec * 0.96)):
+                return
             await asyncio.sleep(0.15)
-            if seq_id == self.play_seq and self.video_control is not None:
+            if wid == self.video_widget_id and cur_seq == self.play_seq and self.video_control is not None:
                 await self.video_control.seek(ft.Duration(seconds=target))
         except Exception:
             pass
 
-    async def _on_video_loaded(self, seq_id: int):
-        if seq_id != self.play_seq or self.video_control is None:
+    async def _on_video_loaded(self, wid: int):
+        if wid != self.video_widget_id or self.video_control is None:
             return
         if self.pending_seek_sec > 3 and self.last_dur_sec > 0:
-            await self._apply_pending_seek(seq_id)
+            await self._apply_pending_seek(wid, self.play_seq)
 
-    def _on_video_pos(self, e, seq_id: int):
-        if seq_id != self.play_seq:
+    def _on_video_pos(self, e, wid: int):
+        if wid != self.video_widget_id:
             return
-        pos_data = e.data
-        sec = 0
-        if isinstance(pos_data, ft.Duration):
-            sec = int(pos_data.in_seconds)
-        elif isinstance(pos_data, (int, float)):
-            sec = int(pos_data / 1000) if pos_data > 100000 else int(pos_data)
+        sec = self._parse_duration_sec(e.data)
+        if self._ep_switching:
+            if sec < 5:
+                self._ep_switching = False
+            elif (time.monotonic() - self._playlist_swapped_at) > 2.5:
+                self._ep_switching = False
+            else:
+                return
         self.last_pos_sec = sec
-        if self.pending_seek_sec > 3 and self.last_dur_sec > 0 and sec < 3:
-            self.page.run_task(self._apply_pending_seek, seq_id)
+        if sec >= 1 and self.last_dur_sec == 0 and self._dur_sync_seq != self.play_seq:
+            self._dur_sync_seq = self.play_seq
+            self.page.run_task(self._sync_video_duration, wid, self.play_seq)
+        if self.pending_seek_sec > 3 and sec < 4 and (self.last_dur_sec > 0 or sec >= 1):
+            self.page.run_task(self._apply_pending_seek, wid, self.play_seq)
         now = time.monotonic()
         if sec > 2 and now - self.last_history_save_ts >= 8.0:
             self.last_history_save_ts = now
             self._save_current_history()
 
-    def _on_video_dur(self, e, seq_id: int):
-        if seq_id != self.play_seq:
+    def _on_video_dur(self, e, wid: int):
+        if wid != self.video_widget_id:
             return
-        dur_data = e.data
-        if isinstance(dur_data, ft.Duration):
-            self.last_dur_sec = int(dur_data.in_seconds)
-        elif isinstance(dur_data, (int, float)):
-            self.last_dur_sec = int(dur_data / 1000) if dur_data > 100000 else int(dur_data)
+        sec = self._parse_duration_sec(e.data)
+        if self._ep_switching and sec <= 0:
+            return
+        self.last_dur_sec = sec
+        if sec > 0 and self._ep_switching and (time.monotonic() - self._playlist_swapped_at) >= 0.05:
+            self._ep_switching = False
         if self.last_dur_sec > 0 and self.pending_seek_sec > 3:
-            self.page.run_task(self._apply_pending_seek, seq_id)
+            self.page.run_task(self._apply_pending_seek, wid, self.play_seq)
 
-    async def _on_video_complete(self, e, seq_id: int):
-        if seq_id != self.play_seq or e.data is not True:
-            return
-        if self.last_dur_sec < 15 or self.last_pos_sec < max(10, self.last_dur_sec - 25):
+    async def _on_video_complete(self, e, wid: int):
+        if wid != self.video_widget_id or e.data is not True or self._ep_switching:
             return
         if (time.monotonic() - self.video_started_at) < 5.0:
+            return
+        cur_seq = self.play_seq
+        if self.last_dur_sec < 15 and self.video_control is not None:
+            try:
+                d = await self.video_control.get_duration()
+                self.last_dur_sec = self._parse_duration_sec(d)
+            except Exception:
+                pass
+        if wid != self.video_widget_id or cur_seq != self.play_seq or self._ep_switching:
+            return
+        if self.last_dur_sec < 15 or self.last_pos_sec < max(10, self.last_dur_sec - 25):
             return
         self._save_current_history(force_time=self.last_dur_sec or self.last_pos_sec)
         if self.storage.get_settings().get("auto_next_episode", True):
             await self._step_episode(1)
 
-    def _on_video_error(self, e, seq_id: int):
-        if seq_id != self.play_seq:
+    def _on_video_error(self, e, wid: int):
+        if wid != self.video_widget_id:
             return
         msg = str(e.data or "Ошибка воспроизведения потока")
         self._toast(f"Плеер: {msg}", "#7f1d1d")
@@ -2634,10 +2802,8 @@ class TitleDownloaderApp:
     async def _switch_quality(self, q_obj: dict):
         if q_obj["quality"] == self.current_quality:
             return
-        cur_sec = self.last_pos_sec
-        await self._cleanup_player(save_progress=False)
+        cur_sec = self.last_pos_sec if self.last_pos_sec > 2 else self.pending_seek_sec
         self.play_seq += 1
-        my_seq = self.play_seq
         self.current_quality = q_obj["quality"]
         self.current_stream_url = q_obj["url"]
         self.pending_seek_sec = cur_sec
@@ -2646,8 +2812,7 @@ class TitleDownloaderApp:
         ep = self.current_ep or {"season": 0, "episode": 1}
         ep_tag = f"S{ep['season']:02d}E{ep['episode']:02d}" if ep["season"] else f"E{ep['episode']:02d}"
         self.player_info_text = f"{tr_name} · {ep_tag} · {q_obj['label']}"
-        self._mount_video_widget(q_obj["url"], my_seq)
-        self._rebuild_ui()
+        self._mount_or_swap_video(q_obj["url"], force_recreate=False)
 
     def _cycle_speed(self, e):
         idx = SPEED_OPTIONS.index(self.current_speed) if self.current_speed in SPEED_OPTIONS else 1
@@ -2752,7 +2917,7 @@ class TitleDownloaderApp:
                 self.in_pip = False
                 self._suppress_resize_until = time.monotonic() + 1.2
                 self._sync_detail_layout()
-                self.page.run_task(self._post_fullscreen_check, self.play_seq)
+                self.page.run_task(self._post_fullscreen_check, self.video_widget_id)
 
     async def _step_episode(self, delta: int):
         season = self._current_season()
@@ -2780,8 +2945,10 @@ class TitleDownloaderApp:
             self._save_current_history()
         self.in_fullscreen = False
         self.in_pip = False
+        self._ep_switching = False
         v = self.video_control
         self.video_control = None
+        self.video_widget_id += 1
         self.play_seq += 1
         if v is not None:
             try:
