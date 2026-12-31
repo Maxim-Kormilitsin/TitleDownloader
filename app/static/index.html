@@ -51,6 +51,10 @@
           <span>Загрузки</span>
           <span id="nav-dl-badge" class="badge hidden">0</span>
         </button>
+        <button class="nav-item" data-tab="transfer">
+          <span class="nav-ico">&#8644;</span>
+          <span>Перенос</span>
+        </button>
         <button class="nav-item" data-tab="settings">
           <span class="nav-ico">&#9881;</span>
           <span>Настройки</span>
@@ -299,6 +303,71 @@
         </div>
         <div id="downloads-list" class="downloads-list"></div>
         <div id="offline-library-list" class="offline-library-list hidden"></div>
+      </section>
+
+      <section id="view-transfer" class="view">
+        <div class="view-header">
+          <div>
+            <h2>Перенос данных (JSON)</h2>
+            <div class="view-subtitle">Перенос истории просмотров (тайтлы, озвучки, таймкоды) и закладок между Windows и Android. Существующие тайтлы не удаляются.</div>
+          </div>
+        </div>
+
+        <div id="transfer-local-stats" class="transfer-stats-bar">Загрузка статистики...</div>
+
+        <div class="settings-grid">
+          <div class="panel">
+            <h3>Экспорт в JSON</h3>
+            <p class="transfer-note">Создаёт файл вида <strong>TitleDownloader_ГГГГММДД_ЧЧММСС.json</strong> с вашей историей просмотров (озвучки и таймкоды серий) и закладками. Настройки и локальные пути не выгружаются.</p>
+            <label class="checkbox-row">
+              <input id="tr-exp-history" type="checkbox" checked>
+              <span>История просмотров (тайтлы, озвучки, таймкоды)</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="tr-exp-bookmarks" type="checkbox" checked>
+              <span>Закладки (избранное)</span>
+            </label>
+            <div class="transfer-actions">
+              <button id="btn-transfer-export-file" class="btn btn-primary">Сохранить JSON-файл...</button>
+              <button id="btn-transfer-export-quick" class="btn btn-secondary">В папку загрузок</button>
+            </div>
+            <div id="transfer-export-result" class="transfer-result-box hidden"></div>
+          </div>
+
+          <div class="panel">
+            <h3>Импорт из JSON</h3>
+            <p class="transfer-note">Уникальные тайтлы на этом устройстве всегда сохраняются. При совпадении тайтла на обоих устройствах по умолчанию побеждает больший прогресс (новая серия и озвучка перекрывают старую).</p>
+            <input id="transfer-file-input" type="file" accept=".json,application/json" class="hidden">
+            <div id="transfer-dropzone" class="transfer-dropzone">
+              <div class="transfer-dropzone-title">Перетащите JSON-файл сюда или выберите на диске</div>
+              <button id="btn-transfer-pick" type="button" class="btn btn-secondary btn-sm">Выбрать JSON-файл...</button>
+            </div>
+            <label class="checkbox-row">
+              <input id="tr-imp-history" type="checkbox" checked>
+              <span>Применить историю просмотров</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="tr-imp-bookmarks" type="checkbox" checked>
+              <span>Применить закладки</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="tr-imp-prefer" type="checkbox">
+              <span>При совпадении всегда брать серию и озвучку из файла</span>
+            </label>
+
+            <div id="transfer-preview-box" class="transfer-preview-box hidden">
+              <div id="transfer-preview-title" class="transfer-preview-title"></div>
+              <div id="transfer-preview-details" class="transfer-preview-details"></div>
+              <div class="transfer-safe-badge">Ни один существующий тайтл не будет удалён</div>
+              <div class="transfer-actions">
+                <button id="btn-transfer-apply" class="btn btn-green">Применить перенос</button>
+                <button id="btn-transfer-cancel" class="btn btn-ghost">Отмена</button>
+              </div>
+            </div>
+
+            <div id="transfer-import-result" class="transfer-result-box hidden"></div>
+          </div>
+        </div>
       </section>
 
       <section id="view-settings" class="view">

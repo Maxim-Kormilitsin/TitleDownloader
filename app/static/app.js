@@ -24,6 +24,8 @@ const state = {
   dlSubtab: "queue",
   offlineGroups: [],
   offlineTotalFiles: 0,
+  transferPendingRaw: null,
+  transferPendingName: "",
   confirmCallback: null,
   settings: {},
   currentCard: null,
@@ -339,6 +341,7 @@ async function switchTab(tab) {
     scheduleDownloadsPoll();
   }
   if (tab === "settings") loadSettings();
+  if (tab === "transfer") loadTransferSummary();
   if (tab === "catalog") {
     requestAnimationFrame(() => syncCatalogGridRows());
   }
@@ -2014,6 +2017,165 @@ async function saveSettings() {
   }
 }
 
+function formatTransferTimestamp(ts) {
+  const num = Number(ts || 0);
+  if (!num) return "";
+  try {
+    return new Date(num * 1000).toLocaleString("ru-RU");
+  } catch (_) {
+    return "";
+  }
+}
+
+async function loadTransferSummary() {
+  const el = $("transfer-local-stats");
+  if (!el) return;
+  try {
+    const data = await apiJson("/api/transfer/summary");
+    el.innerHTML = `<span>Сейчас на этом устройстве: <strong>${data.history_count || 0}</strong> в истории · <strong>${data.bookmarks_count || 0}</strong> в закладках</span>`;
+  } catch (e) {
+    el.textContent = `Не удалось получить статистику: ${e.message}`;
+  }
+}
+
+async function exportTransferFile(quick = false) {
+  const incH = $("tr-exp-history").checked;
+  const incB = $("tr-exp-bookmarks").checked;
+  if (!incH && !incB) {
+    toast("Выберите хотя бы историю или закладки", "err");
+    return;
+  }
+  const btn = quick ? $("btn-transfer-export-quick") : $("btn-transfer-export-file");
+  const prevText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Сохранение...";
+  const resBox = $("transfer-export-result");
+  try {
+    const endpoint = quick ? "/api/transfer/export-quick" : "/api/transfer/export-file";
+    const res = await apiJson(endpoint, {
+      method: "POST",
+      body: JSON.stringify({ include_history: incH, include_bookmarks: incB }),
+    });
+    if (res.cancelled) return;
+    resBox.textContent = `Файл сохранён: ${res.filename}\nПуть: ${res.path}\nВыгружено: история — ${res.history_count}, закладки — ${res.bookmarks_count}`;
+    resBox.classList.remove("hidden");
+    toast(`Экспорт сохранён: ${res.filename}`, "ok");
+  } catch (e) {
+    toast(e.message, "err");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prevText;
+  }
+}
+
+function clearTransferPending() {
+  state.transferPendingRaw = null;
+  state.transferPendingName = "";
+  $("transfer-preview-box").classList.add("hidden");
+  $("transfer-file-input").value = "";
+}
+
+async function handleTransferFile(file) {
+  try {
+    const text = await file.text();
+    state.transferPendingRaw = text;
+    state.transferPendingName = file.name || "backup.json";
+    $("transfer-import-result").classList.add("hidden");
+    await refreshTransferPreview();
+  } catch (e) {
+    clearTransferPending();
+    toast(`Не удалось прочитать файл: ${e.message}`, "err");
+  }
+}
+
+async function refreshTransferPreview() {
+  if (state.transferPendingRaw === null) return;
+  const incH = $("tr-imp-history").checked;
+  const incB = $("tr-imp-bookmarks").checked;
+  const preferImp = $("tr-imp-prefer").checked;
+  try {
+    const res = await apiJson("/api/transfer/preview", {
+      method: "POST",
+      body: JSON.stringify({
+        data: state.transferPendingRaw,
+        include_history: incH,
+        include_bookmarks: incB,
+        prefer_import: preferImp,
+      }),
+    });
+    const p = res.preview || {};
+    const dt = formatTransferTimestamp(p.exported_at);
+    $("transfer-preview-title").textContent = dt
+      ? `Файл: ${state.transferPendingName} (от ${dt})`
+      : `Файл: ${state.transferPendingName}`;
+    const lines = [];
+    if (incH) {
+      lines.push(
+        `История в файле: ${p.file_history_count} · добавится новых: ${p.history_added}, обновится: ${p.history_updated}, без изменений: ${p.history_unchanged} (итого станет: ${p.total_history_after})`
+      );
+    } else {
+      lines.push(`История в файле: ${p.file_history_count} (пропущена настройкой)`);
+    }
+    if (incB) {
+      lines.push(
+        `Закладки в файле: ${p.file_bookmarks_count} · добавится новых: ${p.bookmarks_added}, уже есть: ${p.bookmarks_existing} (итого станет: ${p.total_bookmarks_after})`
+      );
+    } else {
+      lines.push(`Закладки в файле: ${p.file_bookmarks_count} (пропущены настройкой)`);
+    }
+    $("transfer-preview-details").textContent = lines.join("\n");
+    $("btn-transfer-apply").disabled = !incH && !incB;
+    $("transfer-preview-box").classList.remove("hidden");
+  } catch (e) {
+    clearTransferPending();
+    toast(e.message, "err");
+  }
+}
+
+async function applyTransferImport() {
+  if (state.transferPendingRaw === null) return;
+  const incH = $("tr-imp-history").checked;
+  const incB = $("tr-imp-bookmarks").checked;
+  const preferImp = $("tr-imp-prefer").checked;
+  if (!incH && !incB) {
+    toast("Выберите хотя бы историю или закладки", "err");
+    return;
+  }
+  const btn = $("btn-transfer-apply");
+  btn.disabled = true;
+  btn.textContent = "Применение...";
+  try {
+    const res = await apiJson("/api/transfer/import", {
+      method: "POST",
+      body: JSON.stringify({
+        data: state.transferPendingRaw,
+        include_history: incH,
+        include_bookmarks: incB,
+        prefer_import: preferImp,
+      }),
+    });
+    const r = res.result || {};
+    state.history = res.history || state.history;
+    state.bookmarks = res.bookmarks || state.bookmarks;
+    const summaryLines = [
+      `Перенос успешно применён (${state.transferPendingName}):`,
+      incH ? `• История: +${r.history_added} новых, обновлено: ${r.history_updated}, сохранено уникальных: ${r.history_kept}` : "",
+      incB ? `• Закладки: +${r.bookmarks_added} новых, уже было: ${r.bookmarks_existing}, сохранено уникальных: ${r.bookmarks_kept}` : "",
+    ].filter(Boolean);
+    const outBox = $("transfer-import-result");
+    outBox.textContent = summaryLines.join("\n");
+    outBox.classList.remove("hidden");
+    clearTransferPending();
+    await loadTransferSummary();
+    toast("Перенос данных завершён", "ok");
+  } catch (e) {
+    toast(e.message, "err");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Применить перенос";
+  }
+}
+
 function bindEvents() {
   document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
@@ -2361,6 +2523,47 @@ function bindEvents() {
 
   $("set-network-mode").addEventListener("change", toggleProxyField);
   $("btn-save-settings").addEventListener("click", saveSettings);
+
+  $("btn-transfer-export-file").addEventListener("click", () => exportTransferFile(false));
+  $("btn-transfer-export-quick").addEventListener("click", () => exportTransferFile(true));
+  $("btn-transfer-pick").addEventListener("click", (e) => {
+    e.stopPropagation();
+    $("transfer-file-input").value = "";
+    $("transfer-file-input").click();
+  });
+  const dropzone = $("transfer-dropzone");
+  dropzone.addEventListener("click", () => {
+    $("transfer-file-input").value = "";
+    $("transfer-file-input").click();
+  });
+  dropzone.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    dropzone.classList.add("drag-over");
+  });
+  dropzone.addEventListener("dragleave", () => {
+    dropzone.classList.remove("drag-over");
+  });
+  dropzone.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dropzone.classList.remove("drag-over");
+    const f = e.dataTransfer?.files?.[0];
+    if (f) handleTransferFile(f);
+  });
+  $("transfer-file-input").addEventListener("change", (e) => {
+    const f = e.target.files?.[0];
+    if (f) handleTransferFile(f);
+  });
+  $("tr-imp-history").addEventListener("change", () => {
+    if (state.transferPendingRaw !== null) refreshTransferPreview();
+  });
+  $("tr-imp-bookmarks").addEventListener("change", () => {
+    if (state.transferPendingRaw !== null) refreshTransferPreview();
+  });
+  $("tr-imp-prefer").addEventListener("change", () => {
+    if (state.transferPendingRaw !== null) refreshTransferPreview();
+  });
+  $("btn-transfer-apply").addEventListener("click", applyTransferImport);
+  $("btn-transfer-cancel").addEventListener("click", clearTransferPending);
 
   $("btn-pick-dir").addEventListener("click", async () => {
     const data = await apiJson("/api/pick-folder", { method: "POST" });

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import re
 import socket
@@ -18,6 +19,7 @@ from app.config import (
     get_allowed_offline_roots,
     get_resource_path,
     is_path_allowed_offline,
+    make_transfer_filename,
     scan_offline_library,
 )
 from app.downloader import DownloadManager, choose_quality, get_ffmpeg_path
@@ -82,6 +84,26 @@ def _pick_folder_dialog(initial_dir: str) -> str:
         folder = filedialog.askdirectory(initialdir=initial_dir or os.path.expanduser("~"), title="Выберите папку для загрузок")
         root.destroy()
         return folder or ""
+    except Exception:
+        return ""
+
+
+def _save_json_dialog(initial_dir: str, default_name: str) -> str:
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        path = filedialog.asksaveasfilename(
+            initialdir=initial_dir or os.path.expanduser("~"),
+            initialfile=default_name,
+            defaultextension=".json",
+            filetypes=[("JSON файлы", "*.json"), ("Все файлы", "*.*")],
+            title="Сохранить файл переноса TitleDownloader",
+        )
+        root.destroy()
+        return path or ""
     except Exception:
         return ""
 
@@ -189,6 +211,12 @@ class AppServer:
         app.router.add_post("/api/history/remove", self.handle_history_remove)
         app.router.add_get("/api/bookmarks", self.handle_bookmarks_get)
         app.router.add_post("/api/bookmarks/toggle", self.handle_bookmarks_toggle)
+        app.router.add_get("/api/transfer/summary", self.handle_transfer_summary)
+        app.router.add_get("/api/transfer/export", self.handle_transfer_export)
+        app.router.add_post("/api/transfer/export-file", self.handle_transfer_export_file)
+        app.router.add_post("/api/transfer/export-quick", self.handle_transfer_export_quick)
+        app.router.add_post("/api/transfer/preview", self.handle_transfer_preview)
+        app.router.add_post("/api/transfer/import", self.handle_transfer_import)
         app.router.add_get("/api/settings", self.handle_settings_get)
         app.router.add_post("/api/settings", self.handle_settings_update)
         app.router.add_post("/api/diagnostics", self.handle_diagnostics)
@@ -621,6 +649,126 @@ class AppServer:
         body = await request.json()
         res = self.storage.toggle_bookmark(body)
         return web.json_response(res)
+
+    async def handle_transfer_summary(self, request: web.Request):
+        return web.json_response(self.storage.get_transfer_counts())
+
+    async def handle_transfer_export(self, request: web.Request):
+        q = request.rel_url.query
+        inc_h = q.get("history", "1") != "0"
+        inc_b = q.get("bookmarks", "1") != "0"
+        payload = self.storage.export_transfer_data(include_history=inc_h, include_bookmarks=inc_b)
+        fname = make_transfer_filename(payload.get("exported_at"))
+        raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        return web.Response(
+            body=raw,
+            content_type="application/json",
+            charset="utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
+
+    async def handle_transfer_export_file(self, request: web.Request):
+        body = await request.json()
+        inc_h = bool(body.get("include_history", True))
+        inc_b = bool(body.get("include_bookmarks", True))
+        if not inc_h and not inc_b:
+            return web.json_response({"ok": False, "error": "Выберите хотя бы историю или закладки"}, status=400)
+        payload = self.storage.export_transfer_data(include_history=inc_h, include_bookmarks=inc_b)
+        fname = make_transfer_filename(payload.get("exported_at"))
+        init_dir = self.storage.get_settings().get("download_dir", "")
+        target_str = await asyncio.to_thread(_save_json_dialog, init_dir, fname)
+        if not target_str:
+            return web.json_response({"ok": False, "cancelled": True})
+        target = Path(target_str)
+        if target.suffix.lower() != ".json":
+            target = target.with_suffix(".json")
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=500)
+        return web.json_response(
+            {
+                "ok": True,
+                "cancelled": False,
+                "path": str(target),
+                "filename": target.name,
+                "history_count": len(payload.get("history") or []),
+                "bookmarks_count": len(payload.get("bookmarks") or []),
+            }
+        )
+
+    async def handle_transfer_export_quick(self, request: web.Request):
+        body = await request.json()
+        inc_h = bool(body.get("include_history", True))
+        inc_b = bool(body.get("include_bookmarks", True))
+        if not inc_h and not inc_b:
+            return web.json_response({"ok": False, "error": "Выберите хотя бы историю или закладки"}, status=400)
+        payload = self.storage.export_transfer_data(include_history=inc_h, include_bookmarks=inc_b)
+        fname = make_transfer_filename(payload.get("exported_at"))
+        dl_dir = Path(self.storage.get_settings().get("download_dir") or os.path.expanduser("~"))
+        try:
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            target = dl_dir / fname
+            target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=500)
+        return web.json_response(
+            {
+                "ok": True,
+                "path": str(target),
+                "filename": target.name,
+                "history_count": len(payload.get("history") or []),
+                "bookmarks_count": len(payload.get("bookmarks") or []),
+            }
+        )
+
+    async def handle_transfer_preview(self, request: web.Request):
+        body = await request.json()
+        raw_data = body.get("data")
+        inc_h = bool(body.get("include_history", True))
+        inc_b = bool(body.get("include_bookmarks", True))
+        prefer_imp = bool(body.get("prefer_import", False))
+        try:
+            preview = self.storage.preview_transfer_data(
+                raw_data,
+                include_history=inc_h,
+                include_bookmarks=inc_b,
+                prefer_import=prefer_imp,
+            )
+            return web.json_response({"ok": True, "preview": preview})
+        except ValueError as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=400)
+        except Exception as e:
+            return web.json_response({"ok": False, "error": f"Ошибка чтения файла: {e}"}, status=400)
+
+    async def handle_transfer_import(self, request: web.Request):
+        body = await request.json()
+        raw_data = body.get("data")
+        inc_h = bool(body.get("include_history", True))
+        inc_b = bool(body.get("include_bookmarks", True))
+        prefer_imp = bool(body.get("prefer_import", False))
+        if not inc_h and not inc_b:
+            return web.json_response({"ok": False, "error": "Выберите хотя бы историю или закладки"}, status=400)
+        try:
+            result = self.storage.import_transfer_data(
+                raw_data,
+                include_history=inc_h,
+                include_bookmarks=inc_b,
+                prefer_import=prefer_imp,
+            )
+            return web.json_response(
+                {
+                    "ok": True,
+                    "result": result,
+                    "history": self.storage.get_history(),
+                    "bookmarks": self.storage.get_bookmarks(),
+                }
+            )
+        except ValueError as e:
+            return web.json_response({"ok": False, "error": str(e)}, status=400)
+        except Exception as e:
+            return web.json_response({"ok": False, "error": f"Ошибка импорта: {e}"}, status=400)
 
     async def handle_settings_get(self, request: web.Request):
         return web.json_response(

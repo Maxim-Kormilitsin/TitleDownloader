@@ -1,4 +1,5 @@
 import asyncio
+import json
 import math
 import os
 import sys
@@ -23,6 +24,7 @@ try:
         format_time,
         get_default_downloads_dir,
         is_android_env,
+        make_transfer_filename,
         scan_offline_library,
     )
     from pip_service import TitlePip
@@ -41,6 +43,7 @@ except ImportError:
         format_time,
         get_default_downloads_dir,
         is_android_env,
+        make_transfer_filename,
         scan_offline_library,
     )
     from src.pip_service import TitlePip
@@ -239,6 +242,7 @@ NAV_ITEMS = [
     ("downloads", "Загрузки", ft.Icons.DOWNLOAD_OUTLINED, ft.Icons.DOWNLOAD),
     ("history", "История", ft.Icons.HISTORY_OUTLINED, ft.Icons.HISTORY),
     ("bookmarks", "Закладки", ft.Icons.BOOKMARK_BORDER, ft.Icons.BOOKMARK),
+    ("transfer", "Перенос", ft.Icons.SWAP_HORIZ_OUTLINED, ft.Icons.SWAP_HORIZ),
     ("settings", "Настройки", ft.Icons.SETTINGS_OUTLINED, ft.Icons.SETTINGS),
 ]
 
@@ -318,6 +322,19 @@ class TitleDownloaderApp:
         self._sidebar_ref = None
         self._safe_area_ref = None
         self.pip_service = TitlePip(on_change=self._on_pip_changed)
+        self.file_picker = ft.FilePicker()
+
+        self.tr_exp_history = True
+        self.tr_exp_bookmarks = True
+        self.tr_imp_history = True
+        self.tr_imp_bookmarks = True
+        self.tr_imp_prefer = False
+        self.tr_pending_raw = None
+        self.tr_pending_name = ""
+        self.tr_pending_preview = None
+        self.tr_export_note = ""
+        self.tr_import_note = ""
+        self.tr_busy = False
 
         self.range_from_val = "1"
         self.range_to_val = ""
@@ -485,6 +502,9 @@ class TitleDownloaderApp:
             color_scheme_seed=ACCENT,
             scaffold_bgcolor=BG,
             visual_density=ft.VisualDensity.COMPACT,
+            navigation_bar_theme=ft.NavigationBarTheme(
+                label_text_style=ft.TextStyle(size=10.5),
+            ),
         )
         self._root_holder.bgcolor = BG
         self._apply_theme_to_settings_controls()
@@ -598,6 +618,10 @@ class TitleDownloaderApp:
         self.page.on_close = self._on_page_close
         try:
             self.page.services.append(self.pip_service)
+        except Exception:
+            pass
+        try:
+            self.page.services.append(self.file_picker)
         except Exception:
             pass
         is_land, _, w, h = self._layout_mode()
@@ -820,6 +844,8 @@ class TitleDownloaderApp:
             main_body = self._build_history_view(is_land, w)
         elif self.active_tab == "bookmarks":
             main_body = self._build_bookmarks_view(is_land, w)
+        elif self.active_tab == "transfer":
+            main_body = self._build_transfer_view(is_land, w)
         else:
             main_body = self._build_settings_view(is_land, w)
 
@@ -848,6 +874,7 @@ class TitleDownloaderApp:
             bgcolor=BG_ELEV,
             indicator_color=ACCENT_SOFT,
             height=62,
+            label_padding=ft.Padding.symmetric(horizontal=0),
             visible=(not is_land) and (not self.in_pip),
             destinations=destinations,
             on_change=lambda e: self._select_tab(NAV_ITEMS[e.control.selected_index][0]),
@@ -3975,6 +4002,398 @@ class TitleDownloaderApp:
             padding=ft.Padding.all(pad),
             content=ft.Column(expand=True, spacing=10, controls=[header, body]),
         )
+
+    def _build_transfer_view(self, is_land: bool, w: float) -> ft.Control:
+        pad = 14 if is_land else 10
+        counts = self.storage.get_transfer_counts()
+
+        stats_banner = ft.Container(
+            bgcolor=BG_ELEV,
+            border=ft.Border.all(1, BORDER),
+            border_radius=12,
+            padding=ft.Padding.symmetric(horizontal=12, vertical=10),
+            content=ft.Text(
+                f"Сейчас на устройстве: {counts['history_count']} в истории · {counts['bookmarks_count']} в закладках",
+                size=13,
+                weight=ft.FontWeight.W_600,
+                color=TEXT,
+            ),
+        )
+
+        def _toggle_exp_h(e):
+            self.tr_exp_history = bool(e.control.value)
+
+        def _toggle_exp_b(e):
+            self.tr_exp_bookmarks = bool(e.control.value)
+
+        def _toggle_imp_h(e):
+            self.tr_imp_history = bool(e.control.value)
+            if self.tr_pending_raw is not None:
+                self._refresh_transfer_preview()
+
+        def _toggle_imp_b(e):
+            self.tr_imp_bookmarks = bool(e.control.value)
+            if self.tr_pending_raw is not None:
+                self._refresh_transfer_preview()
+
+        def _toggle_imp_prefer(e):
+            self.tr_imp_prefer = bool(e.control.value)
+            if self.tr_pending_raw is not None:
+                self._refresh_transfer_preview()
+
+        exp_controls = [
+            ft.Text("Экспорт в JSON", size=15, weight=ft.FontWeight.W_700, color=TEXT),
+            ft.Text(
+                "Сохраняет историю (тайтлы, озвучки и таймкоды серий) и закладки в файл TitleDownloader_ГГГГММДД_ЧЧММСС.json. Настройки и локальные файлы не выгружаются.",
+                size=12,
+                color=TEXT_DIM,
+            ),
+            ft.Switch(
+                label="История просмотров (тайтлы, озвучки, таймкоды)",
+                value=self.tr_exp_history,
+                active_color=ACCENT,
+                on_change=_toggle_exp_h,
+            ),
+            ft.Switch(
+                label="Закладки (избранное)",
+                value=self.tr_exp_bookmarks,
+                active_color=ACCENT,
+                on_change=_toggle_exp_b,
+            ),
+            ft.Row(
+                wrap=True,
+                spacing=8,
+                run_spacing=8,
+                controls=[
+                    ft.Button(
+                        "Сохранить JSON-файл...",
+                        icon=ft.Icons.UPLOAD_FILE,
+                        bgcolor=ACCENT,
+                        color="#ffffff",
+                        disabled=self.tr_busy,
+                        on_click=lambda e: self.page.run_task(self._export_transfer_dialog),
+                    ),
+                    ft.OutlinedButton(
+                        "В папку загрузок",
+                        icon=ft.Icons.DOWNLOAD,
+                        disabled=self.tr_busy,
+                        on_click=lambda e: self.page.run_task(self._export_transfer_quick),
+                    ),
+                ],
+            ),
+        ]
+        if self.tr_export_note:
+            exp_controls.append(
+                ft.Container(
+                    bgcolor=GREEN_SOFT,
+                    border=ft.Border.all(1, GREEN),
+                    border_radius=10,
+                    padding=ft.Padding.all(10),
+                    content=ft.Text(self.tr_export_note, size=12, color=TEXT, selectable=True),
+                )
+            )
+
+        p_exp = ft.Container(
+            bgcolor=BG_ELEV,
+            border=ft.Border.all(1, BORDER),
+            border_radius=12,
+            padding=ft.Padding.all(14),
+            expand=is_land and w >= 900,
+            content=ft.Column(spacing=10, controls=exp_controls),
+        )
+
+        imp_controls = [
+            ft.Text("Импорт из JSON", size=15, weight=ft.FontWeight.W_700, color=TEXT),
+            ft.Text(
+                "Существующие тайтлы на этом устройстве не удаляются. При совпадении тайтла по умолчанию побеждает больший прогресс (новая серия и озвучка перекрывают старую).",
+                size=12,
+                color=TEXT_DIM,
+            ),
+            ft.Button(
+                "Выбрать JSON-файл",
+                icon=ft.Icons.FOLDER_OPEN,
+                bgcolor=BG_CARD,
+                color=TEXT,
+                disabled=self.tr_busy,
+                on_click=lambda e: self.page.run_task(self._pick_transfer_file),
+            ),
+            ft.Switch(
+                label="Применить историю просмотров",
+                value=self.tr_imp_history,
+                active_color=ACCENT,
+                on_change=_toggle_imp_h,
+            ),
+            ft.Switch(
+                label="Применить закладки",
+                value=self.tr_imp_bookmarks,
+                active_color=ACCENT,
+                on_change=_toggle_imp_b,
+            ),
+            ft.Switch(
+                label="При совпадении всегда брать серию и озвучку из файла",
+                value=self.tr_imp_prefer,
+                active_color=ACCENT,
+                on_change=_toggle_imp_prefer,
+            ),
+        ]
+
+        if self.tr_pending_preview is not None:
+            p = self.tr_pending_preview
+            exp_ts = int(p.get("exported_at") or 0)
+            dt_part = f" (от {time.strftime('%d.%m.%Y %H:%M', time.localtime(exp_ts))})" if exp_ts > 0 else ""
+            det_lines = []
+            if self.tr_imp_history:
+                det_lines.append(
+                    f"История в файле: {p['file_history_count']} · новых: +{p['history_added']}, обновится: {p['history_updated']}, без изменений: {p['history_unchanged']} (итого: {p['total_history_after']})"
+                )
+            else:
+                det_lines.append(f"История в файле: {p['file_history_count']} (пропущена)")
+            if self.tr_imp_bookmarks:
+                det_lines.append(
+                    f"Закладки в файле: {p['file_bookmarks_count']} · новых: +{p['bookmarks_added']}, уже есть: {p['bookmarks_existing']} (итого: {p['total_bookmarks_after']})"
+                )
+            else:
+                det_lines.append(f"Закладки в файле: {p['file_bookmarks_count']} (пропущены)")
+
+            imp_controls.append(
+                ft.Container(
+                    bgcolor=BG,
+                    border=ft.Border.all(1, BORDER),
+                    border_radius=10,
+                    padding=ft.Padding.all(12),
+                    content=ft.Column(
+                        spacing=8,
+                        controls=[
+                            ft.Text(f"Файл: {self.tr_pending_name}{dt_part}", size=13, weight=ft.FontWeight.W_700, color=TEXT),
+                            ft.Text("\n".join(det_lines), size=12, color=TEXT_DIM),
+                            ft.Container(
+                                bgcolor=GREEN_SOFT,
+                                border=ft.Border.all(1, GREEN),
+                                border_radius=8,
+                                padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+                                content=ft.Text("Ни один существующий тайтл не будет удалён", size=12, weight=ft.FontWeight.W_600, color=TEXT),
+                            ),
+                            ft.Row(
+                                wrap=True,
+                                spacing=8,
+                                run_spacing=8,
+                                controls=[
+                                    ft.Button(
+                                        "Применить перенос",
+                                        icon=ft.Icons.CHECK,
+                                        bgcolor=GREEN,
+                                        color=GREEN_BTN_FG,
+                                        disabled=self.tr_busy or (not self.tr_imp_history and not self.tr_imp_bookmarks),
+                                        on_click=lambda e: self._apply_transfer_import(),
+                                    ),
+                                    ft.OutlinedButton(
+                                        "Отмена",
+                                        disabled=self.tr_busy,
+                                        on_click=lambda e: self._cancel_transfer_pending(),
+                                    ),
+                                ],
+                            ),
+                        ],
+                    ),
+                )
+            )
+
+        if self.tr_import_note:
+            imp_controls.append(
+                ft.Container(
+                    bgcolor=GREEN_SOFT,
+                    border=ft.Border.all(1, GREEN),
+                    border_radius=10,
+                    padding=ft.Padding.all(10),
+                    content=ft.Text(self.tr_import_note, size=12, color=TEXT),
+                )
+            )
+
+        p_imp = ft.Container(
+            bgcolor=BG_ELEV,
+            border=ft.Border.all(1, BORDER),
+            border_radius=12,
+            padding=ft.Padding.all(14),
+            expand=is_land and w >= 900,
+            content=ft.Column(spacing=10, controls=imp_controls),
+        )
+
+        if is_land and w >= 900:
+            panels = ft.Row(spacing=12, vertical_alignment=ft.CrossAxisAlignment.START, controls=[p_exp, p_imp])
+        else:
+            panels = ft.Column(spacing=12, controls=[p_exp, p_imp])
+
+        return ft.Container(
+            expand=True,
+            padding=ft.Padding.all(pad),
+            content=ft.Column(
+                expand=True,
+                scroll=ft.ScrollMode.AUTO,
+                spacing=12,
+                controls=[
+                    ft.Text("Перенос данных (JSON)", size=18, weight=ft.FontWeight.W_700, color=TEXT),
+                    stats_banner,
+                    panels,
+                    ft.Container(height=16),
+                ],
+            ),
+        )
+
+    def _build_transfer_export_bytes(self) -> tuple:
+        payload = self.storage.export_transfer_data(
+            include_history=self.tr_exp_history,
+            include_bookmarks=self.tr_exp_bookmarks,
+        )
+        fname = make_transfer_filename(payload.get("exported_at"))
+        raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        return payload, fname, raw
+
+    async def _export_transfer_dialog(self):
+        if not self.tr_exp_history and not self.tr_exp_bookmarks:
+            self._toast("Выберите хотя бы историю или закладки", "#7f1d1d")
+            return
+        self.tr_busy = True
+        self._rebuild_ui()
+        try:
+            payload, fname, raw = self._build_transfer_export_bytes()
+            saved = await self.file_picker.save_file(
+                dialog_title="Сохранить перенос TitleDownloader",
+                file_name=fname,
+                file_type=ft.FilePickerFileType.ANY,
+                src_bytes=raw,
+            )
+            if saved:
+                h_cnt = len(payload.get("history") or [])
+                b_cnt = len(payload.get("bookmarks") or [])
+                self.tr_export_note = f"Файл сохранён: {fname}\nВыгружено: история — {h_cnt}, закладки — {b_cnt}"
+                self._toast(f"Экспорт сохранён: {fname}", "#14532d")
+        except Exception:
+            await self._export_transfer_quick(from_fallback=True)
+            return
+        finally:
+            self.tr_busy = False
+            self._rebuild_ui()
+
+    async def _export_transfer_quick(self, from_fallback: bool = False):
+        if not self.tr_exp_history and not self.tr_exp_bookmarks:
+            self._toast("Выберите хотя бы историю или закладки", "#7f1d1d")
+            return
+        if not from_fallback:
+            self.tr_busy = True
+            self._rebuild_ui()
+        try:
+            payload, fname, raw = self._build_transfer_export_bytes()
+            dl_dir = Path(self.storage.get_settings().get("download_dir") or get_default_downloads_dir())
+            try:
+                dl_dir.mkdir(parents=True, exist_ok=True)
+                target = dl_dir / fname
+                target.write_bytes(raw)
+            except OSError:
+                fallback_dir = Path(get_default_downloads_dir())
+                fallback_dir.mkdir(parents=True, exist_ok=True)
+                target = fallback_dir / fname
+                target.write_bytes(raw)
+            try:
+                await self.pip_service.scan_media(str(target))
+            except Exception:
+                pass
+            h_cnt = len(payload.get("history") or [])
+            b_cnt = len(payload.get("bookmarks") or [])
+            self.tr_export_note = f"Файл сохранён: {target.name}\nПуть: {target}\nВыгружено: история — {h_cnt}, закладки — {b_cnt}"
+            self._toast(f"Сохранено: {target.name}", "#14532d")
+        except Exception as e:
+            self._toast(f"Ошибка сохранения: {e}", "#7f1d1d")
+        finally:
+            self.tr_busy = False
+            self._rebuild_ui()
+
+    async def _pick_transfer_file(self):
+        self.tr_busy = True
+        self._rebuild_ui()
+        try:
+            files = await self.file_picker.pick_files(
+                dialog_title="Выберите JSON-файл переноса",
+                file_type=ft.FilePickerFileType.ANY,
+                allow_multiple=False,
+                with_data=True,
+            )
+            if not files:
+                return
+            picked = files[0]
+            raw_bytes = picked.bytes
+            if raw_bytes is None and picked.path:
+                raw_bytes = Path(picked.path).read_bytes()
+            if not raw_bytes:
+                raise ValueError("Не удалось прочитать содержимое файла")
+            text = raw_bytes.decode("utf-8-sig")
+            preview = self.storage.preview_transfer_data(
+                text,
+                include_history=self.tr_imp_history,
+                include_bookmarks=self.tr_imp_bookmarks,
+                prefer_import=self.tr_imp_prefer,
+            )
+            self.tr_pending_raw = text
+            self.tr_pending_name = picked.name or "backup.json"
+            self.tr_pending_preview = preview
+            self.tr_import_note = ""
+        except Exception as e:
+            self.tr_pending_raw = None
+            self.tr_pending_name = ""
+            self.tr_pending_preview = None
+            self._toast(str(e), "#7f1d1d")
+        finally:
+            self.tr_busy = False
+            self._rebuild_ui()
+
+    def _refresh_transfer_preview(self):
+        if self.tr_pending_raw is None:
+            return
+        try:
+            self.tr_pending_preview = self.storage.preview_transfer_data(
+                self.tr_pending_raw,
+                include_history=self.tr_imp_history,
+                include_bookmarks=self.tr_imp_bookmarks,
+                prefer_import=self.tr_imp_prefer,
+            )
+        except Exception as e:
+            self.tr_pending_raw = None
+            self.tr_pending_name = ""
+            self.tr_pending_preview = None
+            self._toast(str(e), "#7f1d1d")
+        self._rebuild_ui()
+
+    def _cancel_transfer_pending(self):
+        self.tr_pending_raw = None
+        self.tr_pending_name = ""
+        self.tr_pending_preview = None
+        self._rebuild_ui()
+
+    def _apply_transfer_import(self):
+        if self.tr_pending_raw is None:
+            return
+        if not self.tr_imp_history and not self.tr_imp_bookmarks:
+            self._toast("Выберите хотя бы историю или закладки", "#7f1d1d")
+            return
+        try:
+            res = self.storage.import_transfer_data(
+                self.tr_pending_raw,
+                include_history=self.tr_imp_history,
+                include_bookmarks=self.tr_imp_bookmarks,
+                prefer_import=self.tr_imp_prefer,
+            )
+            lines = [f"Перенос применён ({self.tr_pending_name}):"]
+            if self.tr_imp_history:
+                lines.append(f"• История: +{res['history_added']} новых, обновлено: {res['history_updated']}, сохранено уникальных: {res['history_kept']}")
+            if self.tr_imp_bookmarks:
+                lines.append(f"• Закладки: +{res['bookmarks_added']} новых, уже было: {res['bookmarks_existing']}, сохранено уникальных: {res['bookmarks_kept']}")
+            self.tr_import_note = "\n".join(lines)
+            self.tr_pending_raw = None
+            self.tr_pending_name = ""
+            self.tr_pending_preview = None
+            self._toast("Перенос данных завершён", "#14532d")
+        except Exception as e:
+            self._toast(f"Ошибка импорта: {e}", "#7f1d1d")
+        self._rebuild_ui()
 
     def _build_settings_view(self, is_land: bool, w: float) -> ft.Control:
         pad = 14 if is_land else 10
