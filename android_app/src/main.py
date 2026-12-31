@@ -1,4 +1,5 @@
 import asyncio
+import math
 import os
 import sys
 import time
@@ -262,13 +263,17 @@ class TitleDownloaderApp:
         self.dl_subtab = "queue"
 
         self.query = ""
+        self._active_query = ""
         self.search_mode = "title"
         self.filter_types = "anime-serial,anime"
         self.filter_sort = "updated_at"
         self.filter_tr_type = ""
         self.group_results = self.storage.get_settings().get("group_results", True) is not False
         self.filters_open = False
+        self.catalog_pool = []
         self.catalog_items = []
+        self.catalog_total = 0
+        self.catalog_is_search = False
         self.next_page = ""
         self.catalog_loading = False
         self.catalog_status = "Загрузка каталога..."
@@ -674,11 +679,57 @@ class TitleDownloaderApp:
         await self.downloader.stop()
         await self.client.close()
 
+    def _catalog_grid_metrics(self, is_land: bool, w: float) -> tuple:
+        if not is_land:
+            avail_w = max(240.0, w - 20.0)
+        elif w >= 900:
+            avail_w = max(400.0, w - 244.0)
+        elif w >= 680:
+            avail_w = max(320.0, w - 202.0)
+        else:
+            avail_w = max(280.0, w - 96.0)
+        if avail_w < 460:
+            max_ext = 200.0
+            ratio = 0.58
+        elif avail_w < 720:
+            max_ext = 190.0
+            ratio = 0.60
+        else:
+            max_ext = 190.0
+            ratio = 0.61
+        cols = max(2, int(math.ceil(avail_w / (max_ext + 10.0))))
+        return cols, ratio
+
+    def _layout_bucket(self, is_land: bool, bucket: str, w: float, h: float) -> tuple:
+        cols, _ = self._catalog_grid_metrics(is_land, w)
+        return (is_land, bucket, cols, int(w // 80), int(h // 80))
+
+    def _catalog_item_key(self, item: dict):
+        return item.get("group_key") if self.group_results else item.get("flat_key", item.get("kodik_id"))
+
+    def _visible_catalog_count(self, cols: int, allow_zero: bool = False) -> int:
+        total = len(self.catalog_pool)
+        if not total:
+            return 0
+        if self.catalog_is_search or (not self.next_page) or cols <= 1:
+            return total
+        aligned = (total // cols) * cols
+        if aligned == 0 and not allow_zero:
+            return total
+        return aligned
+
+    def _format_catalog_status(self) -> str:
+        vis = len(self.catalog_items)
+        if self.catalog_is_search:
+            return f"Найдено: {vis}"
+        tot = self.catalog_total or vis
+        return f"Показано {vis} (всего ~{tot})"
+
     def _on_resize(self, e):
         if self.in_fullscreen or self.in_pip or time.monotonic() < self._suppress_resize_until:
             return
         is_land, bucket, w, h = self._layout_mode()
-        cur_bucket = (is_land, bucket, int(w // 80), int(h // 80))
+        cur_bucket = self._layout_bucket(is_land, bucket, w, h)
         if cur_bucket != self._last_layout_bucket:
             prev_land = self._last_layout_bucket[0] if self._last_layout_bucket else is_land
             if prev_land and not is_land:
@@ -743,7 +794,7 @@ class TitleDownloaderApp:
 
     def _rebuild_ui(self):
         is_land, bucket, w, h = self._layout_mode()
-        self._last_layout_bucket = (is_land, bucket, int(w // 80), int(h // 80))
+        self._last_layout_bucket = self._layout_bucket(is_land, bucket, w, h)
         self._ui_gen += 1
         self._dl_badge_texts.clear()
         self._pending_posters = []
@@ -1055,6 +1106,20 @@ class TitleDownloaderApp:
             )
             top_rows.append(filters_wrap)
 
+        cols, _ = self._catalog_grid_metrics(is_land, w)
+        if self.catalog_pool:
+            vis_cnt = self._visible_catalog_count(cols, allow_zero=False)
+            self.catalog_items = self.catalog_pool[:vis_cnt]
+            if not self.catalog_loading and not self.catalog_status.startswith("Ошибка"):
+                self.catalog_status = self._format_catalog_status()
+            if (
+                not self.catalog_is_search
+                and self.next_page
+                and not self.catalog_loading
+                and self._visible_catalog_count(cols, allow_zero=True) == 0
+            ):
+                self._start_catalog_load(reset=False)
+
         self._cat_status_txt = ft.Text(
             self.catalog_status,
             size=11 if not is_land else 12,
@@ -1155,23 +1220,13 @@ class TitleDownloaderApp:
         )
 
     def _build_poster_grid(self, items: list, is_land: bool, w: float) -> ft.GridView:
-        avail_w = w - (236 if (is_land and w >= 900) else (190 if (is_land and w >= 680) else (84 if is_land else 20)))
-        if avail_w < 460:
-            max_ext = 200
-            ratio = 0.58
-        elif avail_w < 720:
-            max_ext = 180
-            ratio = 0.60
-        else:
-            max_ext = 182
-            ratio = 0.61
-
+        cols, ratio = self._catalog_grid_metrics(is_land, w)
         hist_map = {_card_key(h): h for h in self.storage.get_history()}
         cards = [self._build_poster_card(it, hist_map.get(_card_key(it))) for it in items]
         return ft.GridView(
             key="catalog_grid",
             expand=True,
-            max_extent=max_ext,
+            runs_count=cols,
             child_aspect_ratio=ratio,
             spacing=10,
             run_spacing=10,
@@ -1404,7 +1459,7 @@ class TitleDownloaderApp:
         return task
 
     async def _fetch_catalog_page(self, reset: bool) -> dict:
-        q = self.query.strip()
+        q = self._active_query if self.catalog_is_search else ""
         if q:
             sort_val = "imdb_rating" if self.filter_sort == "updated_at" else self.filter_sort
             return await self.client.search(
@@ -1432,11 +1487,26 @@ class TitleDownloaderApp:
             seq = self._catalog_seq
         self.catalog_loading = True
         added_items = []
-        in_place = (not reset) and self.active_tab == "catalog" and not self.in_detail and self._cat_grid is not None
+        is_land_pre, _, w_pre, _ = self._layout_mode()
+        cols_now, _ = self._catalog_grid_metrics(is_land_pre, w_pre)
+        prev_vis = 0 if reset else len(self.catalog_items)
+        in_place = (
+            (not reset)
+            and self.active_tab == "catalog"
+            and not self.in_detail
+            and self._cat_grid is not None
+            and getattr(self._cat_grid, "runs_count", None) == cols_now
+            and len(self._cat_grid.controls) == prev_vis
+        )
         if reset:
+            q = self.query.strip()
+            self._active_query = q
+            self.catalog_is_search = bool(q)
             self.next_page = ""
+            self.catalog_pool = []
             self.catalog_items = []
-            self.catalog_status = "Поиск..." if self.query.strip() else "Загрузка каталога..."
+            self.catalog_total = 0
+            self.catalog_status = "Поиск..." if self.catalog_is_search else "Загрузка каталога..."
             if self.active_tab == "catalog" and not self.in_detail:
                 self._rebuild_ui()
         elif in_place:
@@ -1453,7 +1523,6 @@ class TitleDownloaderApp:
         try:
             if force_reset_client:
                 await self.client.reset_client()
-            q = self.query.strip()
             try:
                 data = await asyncio.wait_for(self._fetch_catalog_page(reset), timeout=11.0)
             except asyncio.CancelledError:
@@ -1469,23 +1538,43 @@ class TitleDownloaderApp:
 
             if seq != self._catalog_seq:
                 return
-            new_items = data.get("items") or []
-            if reset:
-                self.catalog_items = new_items
-            else:
-                seen = {
-                    (x.get("group_key") if self.group_results else x.get("flat_key", x.get("kodik_id")))
-                    for x in self.catalog_items
-                }
-                for it in new_items:
-                    k = it.get("group_key") if self.group_results else it.get("flat_key", it.get("kodik_id"))
-                    if k not in seen:
-                        self.catalog_items.append(it)
-                        added_items.append(it)
-                        seen.add(k)
+            seen = {self._catalog_item_key(x) for x in self.catalog_pool}
+            for it in data.get("items") or []:
+                k = self._catalog_item_key(it)
+                if k not in seen:
+                    self.catalog_pool.append(it)
+                    seen.add(k)
             self.next_page = data.get("next_page") or ""
-            total = data.get("total", len(self.catalog_items))
-            self.catalog_status = f"Показано {len(self.catalog_items)} (всего ~{total})" if not q else f"Найдено: {len(self.catalog_items)}"
+            self.catalog_total = data.get("total", len(self.catalog_pool))
+
+            is_land_now, _, w_now, _ = self._layout_mode()
+            cols_now, _ = self._catalog_grid_metrics(is_land_now, w_now)
+            extra = 0
+            while (not self.catalog_is_search) and self.next_page and extra < 3:
+                if self._visible_catalog_count(cols_now, allow_zero=True) > prev_vis:
+                    break
+                extra += 1
+                more_data = await asyncio.wait_for(self._fetch_catalog_page(False), timeout=9.0)
+                if seq != self._catalog_seq:
+                    return
+                for it in more_data.get("items") or []:
+                    k = self._catalog_item_key(it)
+                    if k not in seen:
+                        self.catalog_pool.append(it)
+                        seen.add(k)
+                self.next_page = more_data.get("next_page") or ""
+                if more_data.get("total"):
+                    self.catalog_total = more_data["total"]
+                is_land_now, _, w_now, _ = self._layout_mode()
+                cols_now, _ = self._catalog_grid_metrics(is_land_now, w_now)
+
+            vis_cnt = self._visible_catalog_count(cols_now, allow_zero=False)
+            if reset:
+                self.catalog_items = self.catalog_pool[:vis_cnt]
+            else:
+                added_items = self.catalog_pool[prev_vis:vis_cnt]
+                self.catalog_items = self.catalog_pool[:vis_cnt]
+            self.catalog_status = self._format_catalog_status()
         except asyncio.CancelledError:
             return
         except asyncio.TimeoutError:
@@ -1502,7 +1591,13 @@ class TitleDownloaderApp:
             if seq == self._catalog_seq:
                 self.catalog_loading = False
                 if self.active_tab == "catalog" and not self.in_detail:
-                    if (not reset) and self._cat_grid is not None:
+                    can_in_place = (
+                        (not reset)
+                        and self._cat_grid is not None
+                        and getattr(self._cat_grid, "runs_count", None) == cols_now
+                        and len(self._cat_grid.controls) == prev_vis
+                    )
+                    if can_in_place:
                         if added_items:
                             hist_map = {_card_key(h): h for h in self.storage.get_history()}
                             self._pending_posters = []
@@ -2696,7 +2791,7 @@ class TitleDownloaderApp:
             self._sync_detail_layout()
             return
         is_land, bucket, w, h = self._layout_mode()
-        self._last_layout_bucket = (is_land, bucket, int(w // 80), int(h // 80))
+        self._last_layout_bucket = self._layout_bucket(is_land, bucket, w, h)
 
     async def _sync_video_duration(self, wid: int, ep_seq: int):
         if wid != self.video_widget_id or ep_seq != self.play_seq or self.video_control is None:
@@ -2874,7 +2969,7 @@ class TitleDownloaderApp:
         pbox.border_radius = ft.BorderRadius.all(0 if active_pip else 12)
         pbox.border = ft.Border.all(0, "#000000") if active_pip else ft.Border.all(1, BORDER)
 
-        self._last_layout_bucket = (is_land, bucket, int(w // 80), int(h // 80))
+        self._last_layout_bucket = self._layout_bucket(is_land, bucket, w, h)
         try:
             self.page.update()
         except Exception:

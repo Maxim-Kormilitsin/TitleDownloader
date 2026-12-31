@@ -11,6 +11,12 @@ const state = {
   groupResults: true,
   nextPage: "",
   items: [],
+  catalogPool: [],
+  catalogTotal: 0,
+  catalogLastMs: 0,
+  catalogLoading: false,
+  gridCols: 0,
+  catalogResizeTimer: null,
   bookmarks: [],
   history: [],
   downloads: [],
@@ -333,6 +339,9 @@ async function switchTab(tab) {
     scheduleDownloadsPoll();
   }
   if (tab === "settings") loadSettings();
+  if (tab === "catalog") {
+    requestAnimationFrame(() => syncCatalogGridRows());
+  }
 }
 
 function destroyPlayer() {
@@ -449,21 +458,137 @@ function renderCardElement(card, index = 0) {
   return el;
 }
 
+function getCatalogItemKey(item) {
+  return state.groupResults ? item.group_key : (item.flat_key || item.kodik_id);
+}
+
+function getCatalogGridCols() {
+  const grid = $("catalog-grid");
+  if (!grid) return 1;
+  const cs = getComputedStyle(grid);
+  const raw = (cs.gridTemplateColumns || "").trim();
+  if (raw && raw !== "none" && !raw.includes("repeat(")) {
+    const tracks = raw.split(/\s+/).filter((t) => /^\d+(\.\d+)?px$/.test(t));
+    if (tracks.length > 0) return tracks.length;
+  }
+  const w = grid.clientWidth || Math.max(200, (window.innerWidth || 1200) - 268);
+  const gap = parseFloat(cs.columnGap || cs.gap) || 16;
+  return Math.max(1, Math.floor((w + gap) / (185 + gap)));
+}
+
+function getCatalogVisibleCount(cols, allowZero = false) {
+  const total = state.catalogPool.length;
+  if (!total) return 0;
+  if (state.catalogMode !== "list" || !state.nextPage || cols <= 1) {
+    return total;
+  }
+  const aligned = Math.floor(total / cols) * cols;
+  if (aligned === 0 && !allowZero) return total;
+  return aligned;
+}
+
+function updateCatalogStatusText() {
+  const statusEl = $("results-status");
+  if (!statusEl) return;
+  const total = state.catalogTotal || state.items.length;
+  const msPart = state.catalogLastMs ? ` · ${state.catalogLastMs} мс` : "";
+  statusEl.textContent = state.catalogMode === "search"
+    ? `Поиск «${state.searchQuery}»: показано ${state.items.length} (всего: ${total})${msPart}`
+    : `Каталог: показано ${state.items.length} из ${total}${msPart}`;
+}
+
+function syncCatalogGridRows() {
+  if (state.activeTab !== "catalog" || state.catalogMode !== "list") return;
+  if (!state.catalogPool.length) return;
+  const grid = $("catalog-grid");
+  if (!grid || !grid.children.length) return;
+  if (!grid.firstElementChild || !grid.firstElementChild.classList.contains("card")) return;
+
+  const cols = getCatalogGridCols();
+  if (cols <= 0) return;
+  const targetVis = getCatalogVisibleCount(cols, true);
+  if (targetVis === 0) {
+    if (state.nextPage && !state.catalogLoading) {
+      fetchCatalog(true);
+    }
+    return;
+  }
+
+  state.gridCols = cols;
+  const curCount = grid.children.length;
+  if (curCount === targetVis && state.items.length === targetVis) return;
+
+  state.items = state.catalogPool.slice(0, targetVis);
+  if (targetVis > curCount) {
+    const frag = document.createDocumentFragment();
+    for (let i = curCount; i < targetVis; i++) {
+      frag.appendChild(renderCardElement(state.items[i], i));
+    }
+    grid.appendChild(frag);
+  } else if (targetVis < curCount) {
+    while (grid.children.length > targetVis && grid.lastElementChild) {
+      grid.lastElementChild.remove();
+    }
+  }
+  $("btn-load-more").classList.toggle("hidden", !state.nextPage);
+  updateCatalogStatusText();
+}
+
+function scheduleCatalogRowSync() {
+  if (state.catalogResizeTimer) clearTimeout(state.catalogResizeTimer);
+  state.catalogResizeTimer = setTimeout(() => {
+    state.catalogResizeTimer = null;
+    syncCatalogGridRows();
+  }, 60);
+}
+
 function renderCatalogGrid(append = false) {
   const grid = $("catalog-grid");
-  if (!append) grid.innerHTML = "";
   if (!state.items.length) {
     grid.innerHTML = '<div class="empty-state">Ничего не найдено. Попробуйте изменить запрос или фильтры.</div>';
     $("btn-load-more").classList.add("hidden");
     return;
   }
-  const startIdx = append ? grid.children.length : 0;
+  const canAppend =
+    append &&
+    grid.children.length > 0 &&
+    grid.firstElementChild &&
+    grid.firstElementChild.classList.contains("card") &&
+    grid.children.length <= state.items.length;
+  if (!canAppend) grid.innerHTML = "";
+  const startIdx = canAppend ? grid.children.length : 0;
   const frag = document.createDocumentFragment();
   for (let i = startIdx; i < state.items.length; i++) {
     frag.appendChild(renderCardElement(state.items[i], i));
   }
   grid.appendChild(frag);
   $("btn-load-more").classList.toggle("hidden", !state.nextPage);
+  if (state.catalogMode === "list") {
+    requestAnimationFrame(() => syncCatalogGridRows());
+  }
+}
+
+async function fetchCatalogPage(useNextPage, signal) {
+  const params = new URLSearchParams();
+  params.set("group", state.groupResults ? "1" : "0");
+  if (useNextPage && state.nextPage) {
+    params.set("next_page", state.nextPage);
+  } else {
+    if (state.selectedTypes) params.set("types", state.selectedTypes);
+    if (state.translationType) params.set("translation_type", state.translationType);
+    const effectiveSort =
+      state.catalogMode === "search" && !state.sortManuallyChanged
+        ? "imdb_rating"
+        : state.sort;
+    if (effectiveSort) params.set("sort", effectiveSort);
+  }
+  let endpoint = "/api/catalog";
+  if (state.catalogMode === "search" && state.searchQuery) {
+    endpoint = "/api/search";
+    params.set("q", state.searchQuery);
+    params.set("mode", state.searchMode);
+  }
+  return apiJson(`${endpoint}?${params.toString()}`, { signal });
 }
 
 async function fetchCatalog(append = false) {
@@ -472,54 +597,62 @@ async function fetchCatalog(append = false) {
   }
   const controller = new AbortController();
   state.catalogAbort = controller;
+  state.catalogLoading = true;
 
   const statusEl = $("results-status");
+  const loadMoreBtn = $("btn-load-more");
+  const prevVisible = append ? state.items.length : 0;
+
   if (!append) {
+    state.catalogPool = [];
+    state.items = [];
+    state.nextPage = "";
+    state.catalogTotal = 0;
     statusEl.textContent = "Загрузка...";
     $("catalog-grid").innerHTML = '<div class="catalog-loading-box"><img class="catalog-loading-gif" src="/static/rem_card.gif" alt=""><div>Загрузка тайтлов...</div></div>';
+  } else if (loadMoreBtn) {
+    loadMoreBtn.disabled = true;
+    loadMoreBtn.textContent = "Загрузка...";
   }
+
   const t0 = performance.now();
   try {
-    const params = new URLSearchParams();
-    params.set("group", state.groupResults ? "1" : "0");
-    if (append && state.nextPage) {
-      params.set("next_page", state.nextPage);
-    } else {
-      if (state.selectedTypes) params.set("types", state.selectedTypes);
-      if (state.translationType) params.set("translation_type", state.translationType);
-      const effectiveSort =
-        state.catalogMode === "search" && !state.sortManuallyChanged
-          ? "imdb_rating"
-          : state.sort;
-      if (effectiveSort) params.set("sort", effectiveSort);
-    }
-    let endpoint = "/api/catalog";
-    if (state.catalogMode === "search" && state.searchQuery) {
-      endpoint = "/api/search";
-      params.set("q", state.searchQuery);
-      params.set("mode", state.searchMode);
-    }
-    const data = await apiJson(`${endpoint}?${params.toString()}`, { signal: controller.signal });
-    if (controller.signal.aborted) return;
-
-    if (append) {
-      const existing = new Set(state.items.map((x) => (state.groupResults ? x.group_key : (x.flat_key || x.kodik_id))));
-      for (const it of data.items || []) {
-        const k = state.groupResults ? it.group_key : (it.flat_key || it.kodik_id);
+    const existing = new Set(append ? state.catalogPool.map(getCatalogItemKey) : []);
+    const appendItems = (rawItems) => {
+      for (const it of rawItems || []) {
+        const k = getCatalogItemKey(it);
         if (!existing.has(k)) {
-          state.items.push(it);
+          state.catalogPool.push(it);
           existing.add(k);
         }
       }
-    } else {
-      state.items = data.items || [];
-    }
+    };
+
+    const data = await fetchCatalogPage(append, controller.signal);
+    if (controller.signal.aborted) return;
+    appendItems(data.items);
     state.nextPage = data.next_page || "";
-    const ms = Math.round(performance.now() - t0);
-    const label = state.catalogMode === "search"
-      ? `Поиск «${state.searchQuery}»: показано ${state.items.length} (всего: ${data.total || state.items.length}) · ${ms} мс`
-      : `Каталог: показано ${state.items.length} из ${data.total || state.items.length} · ${ms} мс`;
-    statusEl.textContent = label;
+    state.catalogTotal = data.total || state.catalogPool.length;
+
+    let cols = getCatalogGridCols();
+    let extraFetches = 0;
+    while (state.catalogMode === "list" && state.nextPage && extraFetches < 3) {
+      const targetCheck = getCatalogVisibleCount(cols, true);
+      if (targetCheck > prevVisible) break;
+      extraFetches += 1;
+      const moreData = await fetchCatalogPage(true, controller.signal);
+      if (controller.signal.aborted) return;
+      appendItems(moreData.items);
+      state.nextPage = moreData.next_page || "";
+      if (moreData.total) state.catalogTotal = moreData.total;
+      cols = getCatalogGridCols();
+    }
+
+    const visCount = getCatalogVisibleCount(cols, false);
+    state.gridCols = cols;
+    state.items = state.catalogPool.slice(0, visCount);
+    state.catalogLastMs = Math.round(performance.now() - t0);
+    updateCatalogStatusText();
     renderCatalogGrid(append);
   } catch (e) {
     if (e.name === "AbortError") return;
@@ -549,6 +682,14 @@ async function fetchCatalog(append = false) {
       }
     }
     toast(e.message, "err");
+  } finally {
+    if (state.catalogAbort === controller) {
+      state.catalogLoading = false;
+      if (loadMoreBtn) {
+        loadMoreBtn.disabled = false;
+        loadMoreBtn.textContent = "Загрузить ещё";
+      }
+    }
   }
 }
 
@@ -1962,6 +2103,13 @@ function bindEvents() {
   });
 
   $("btn-load-more").addEventListener("click", () => fetchCatalog(true));
+
+  const catalogGridEl = $("catalog-grid");
+  if (catalogGridEl && typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver(() => scheduleCatalogRowSync());
+    ro.observe(catalogGridEl);
+  }
+  window.addEventListener("resize", () => scheduleCatalogRowSync());
 
   $("btn-back").addEventListener("click", () => {
     switchTab(state.previousTab || "catalog");
